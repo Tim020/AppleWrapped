@@ -119,6 +119,8 @@ Then `BUILD INDEX` for any still deferred, one statement per collection. Run wit
 
 1. Resolve the token to `(user_id, device_id)`. The token decides the user; a different `device_id` in the body is rejected.
 2. Validate. A `collected_at` more than a day in the future is rejected, because every later upload would then look late. Hash the canonical payload: the validated upload (timestamps normalised, empty strings as `null`, unknown fields dropped), tracks sorted by `persistent_id`, serialised as JSON with sorted keys. A repeated `persistent_id` is rejected.
+
+   A `400` is permanent for the device, so a bad descriptive value must not cause one. Text is cut to 10,000 characters and unstorable characters are replaced; any other metadata or date that is out of range or malformed becomes `null`. Structure, `persistent_id` and the counts are strict.
 3. If the header exists with the same hash, return 200 whatever its `status`. A different hash gets 409.
 4. Write the gzipped chunks (5,000 tracks each), then the header with `status: "received"`, both with persist-to-majority durability. A header therefore implies all its chunks exist. **Return 200 now**: it means stored, not processed. A 50,000-track library takes too long to process within a request.
 5. Process in the background. Uploads are processed one at a time per user, by a single backend instance: any already started first, then in `collected_at` order. A failure is retried with backoff and holds back that user's later uploads. On startup, resume any still `received`. The query filters on `user_id IS NOT MISSING` so that it can use `ix_uploads` across users.

@@ -20,6 +20,24 @@ from marshmallow import (
 MAX_CLOCK_SKEW = timedelta(days=1)
 MAX_TRACKS = 200_000
 _MAX_COUNT = 2**53
+_MAX_TEXT = 10_000
+_TEXT_FIELDS = ("name", "artist", "album_artist", "album", "genre", "media_kind")
+# Descriptive values. A bad one becomes null: rejecting the upload would block the
+# device for good over one tag, because it must not retry a 400.
+_LENIENT_FIELDS = (
+    *_TEXT_FIELDS,
+    "compilation",
+    "year",
+    "duration",
+    "track_number",
+    "disc_number",
+    "date_added",
+    "played_date",
+    "skipped_date",
+    "rating",
+    "favorited",
+    "disliked",
+)
 
 
 def format_utc(moment: datetime) -> str:
@@ -40,16 +58,6 @@ class UtcTimestamp(fields.Field):
             raise ValidationError("Not an ISO 8601 UTC timestamp") from error
 
 
-class Text(fields.String):
-    def _deserialize(self, value, attr, data, **kwargs):
-        text = super()._deserialize(value, attr, data, **kwargs)
-        try:
-            text.encode("utf-8")
-        except UnicodeEncodeError as error:
-            raise ValidationError("Not valid Unicode") from error
-        return text
-
-
 def _optional(field_class, **kwargs):
     return field_class(allow_none=True, load_default=None, **kwargs)
 
@@ -61,7 +69,7 @@ def _count():
 
 
 def _text():
-    return _optional(Text, validate=validate.Length(max=10_000))
+    return _optional(fields.String)
 
 
 def _flag():
@@ -73,10 +81,23 @@ class TrackSchema(Schema):
         unknown = EXCLUDE
 
     @pre_load
-    def empty_strings_are_unknown(self, data, **kwargs):
+    def clean(self, data, **kwargs):
         if not isinstance(data, dict):
             return data
-        return {key: None if value == "" else value for key, value in data.items()}
+        cleaned = {}
+        for key, value in data.items():
+            if value == "":
+                value = None
+            if key in _TEXT_FIELDS and isinstance(value, str):
+                # Lone surrogates cannot be stored
+                value = value.encode("utf-8", "replace").decode()[:_MAX_TEXT]
+            if key in _LENIENT_FIELDS and value is not None:
+                try:
+                    self.fields[key].deserialize(value)
+                except ValidationError:
+                    value = None
+            cleaned[key] = value
+        return cleaned
 
     persistent_id = fields.String(
         required=True, validate=validate.Regexp(r"^[0-9A-Fa-f]{1,64}\Z")

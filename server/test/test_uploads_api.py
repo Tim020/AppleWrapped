@@ -106,11 +106,31 @@ class TestUploadApi(AsyncHTTPTestCase):
             self.body(tracks=[track(1, persistent_id="not hex")]),
             self.body(tracks=[track(1, played_count=-1)]),
             self.body(tracks=[track(1, played_count="3")]),
-            self.body(tracks=[track(1, name="\ud800")]),
             self.body(tracks=[track(1, duration=float("nan"))]),
         ]
         for body in invalid:
             assert self.post(body)[0] == 400, body[:200]
+
+    def test_bad_metadata_does_not_block_the_upload(self):
+        bad = track(
+            1,
+            name="bad \ud800 name",
+            album="x" * 20_000,
+            rating=500,
+            duration=-1,
+            year="soon",
+            date_added="yesterday",
+        )
+
+        assert self.post(self.body(tracks=[bad]))[0] == 200
+        self._app.processor.drain()
+
+        [stored] = self.listener.tracks()
+        assert stored["name"] == "bad ? name"
+        assert len(stored["album"]) == 10_000
+        assert [stored[f] for f in ("rating", "duration", "year", "date_added")] == [
+            None
+        ] * 4
 
     def test_bad_encodings(self):
         gz = {"Content-Encoding": "gzip"}

@@ -127,9 +127,8 @@ def test_queries_use_the_intended_index(store, statement, index):
         f"EXPLAIN {statement}",
         user="u",
         kind="play",
-        start=at(1),
-        end=at(2),
-        size=10,
+        limit=10,
+        **{"from": at(1), "to": at(2)},
     )
 
     assert f"'index': '{index}" in str(plan)

@@ -11,8 +11,8 @@ ALL_TIME = ("0000-01-01T00:00:00Z", "9999-12-31T23:59:59Z")
 _PLAYS = (
     "FROM records e JOIN tracks t ON KEYS e.track_key "
     "JOIN tracks c ON KEYS t.canonical_key "
-    "WHERE e.user_id=$user AND e.kind=$kind AND e.occurred_at>=$start "
-    "AND e.occurred_at<$end AND e.`count`>0 "
+    "WHERE e.user_id=$user AND e.kind=$kind AND e.occurred_at>=$from "
+    "AND e.occurred_at<$to AND e.`count`>0 "
 )
 
 OVERVIEW = (
@@ -24,22 +24,22 @@ OVERVIEW = (
     'SUM(CASE WHEN e.kind="play" THEN e.`count` * IFMISSINGORNULL(t.duration,0) '
     "ELSE 0 END) AS total_time "
     "FROM records e JOIN tracks t ON KEYS e.track_key "
-    'WHERE e.user_id=$user AND e.kind IN ["play","skip"] AND e.occurred_at>=$start '
-    "AND e.occurred_at<$end AND e.`count`>0"
+    'WHERE e.user_id=$user AND e.kind IN ["play","skip"] AND e.occurred_at>=$from '
+    "AND e.occurred_at<$to AND e.`count`>0"
 )
 
 TOP_TRACKS = (
     "SELECT c.name, c.artist, SUM(e.`count`) AS plays "
     + _PLAYS
     + "GROUP BY META(c).id, c.name, c.artist "
-    "ORDER BY SUM(e.`count`) DESC, c.name LIMIT $size"
+    "ORDER BY SUM(e.`count`) DESC, c.name LIMIT $limit"
 )
 
 _TOP_FIELD = (
     "SELECT c.{field}, SUM(e.`count`) AS plays "
     + _PLAYS
     + "AND c.{field} IS NOT NULL GROUP BY c.{field} "
-    "ORDER BY SUM(e.`count`) DESC, c.{field} LIMIT $size"
+    "ORDER BY SUM(e.`count`) DESC, c.{field} LIMIT $limit"
 )
 TOP_ARTISTS = _TOP_FIELD.format(field="artist")
 TOP_GENRES = _TOP_FIELD.format(field="genre")
@@ -49,12 +49,12 @@ TOP_ALBUMS = (
     "SUM(e.`count`) AS plays "
     + _PLAYS
     + "AND c.album_key IS NOT NULL GROUP BY c.album_key "
-    "ORDER BY SUM(e.`count`) DESC, MIN(c.album) LIMIT $size"
+    "ORDER BY SUM(e.`count`) DESC, MIN(c.album) LIMIT $limit"
 )
 
 NEW_DISCOVERIES = (
     "SELECT RAW COUNT(DISTINCT canonical_key) FROM tracks "
-    'WHERE type="track" AND user_id=$user AND date_added>=$start AND date_added<$end'
+    'WHERE type="track" AND user_id=$user AND date_added>=$from AND date_added<$to'
 )
 
 TRACK_COUNT = (
@@ -88,14 +88,14 @@ def utc_range(timezone: str, first: date | None = None, last: date | None = None
 
 
 def overview(store, user_id, start, end) -> dict:
-    row = store.query(OVERVIEW, user=user_id, start=start, end=end)[0]
+    row = store.query(OVERVIEW, user=user_id, **{"from": start, "to": end})[0]
     # Sums over no rows are null
     return {key: value or 0 for key, value in row.items()}
 
 
 def _top(store, statement, user_id, start, end, size, kind="play"):
     return store.query(
-        statement, user=user_id, start=start, end=end, size=size, kind=kind
+        statement, user=user_id, **{"from": start, "to": end}, limit=size, kind=kind
     )
 
 
@@ -124,7 +124,7 @@ def top_genres(store, user_id, start, end, limit=5):
 
 
 def new_discoveries(store, user_id, start, end) -> int:
-    return store.query(NEW_DISCOVERIES, user=user_id, start=start, end=end)[0]
+    return store.query(NEW_DISCOVERIES, user=user_id, **{"from": start, "to": end})[0]
 
 
 def database_stats(store, user_id) -> dict:

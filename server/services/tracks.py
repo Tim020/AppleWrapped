@@ -155,6 +155,8 @@ class TrackResolver:
                     count = entry.get("played_count")
                     track_id = min(usable, key=lambda t: (distance(t, count), t))
                 else:
+                    if track_id in claimed:
+                        track_id = keys.new_track_id(f"{alias_keys[pid]}::split")
                     key = keys.track(self.user_id, track_id)
                     new_tracks[key] = {
                         "type": "track",
