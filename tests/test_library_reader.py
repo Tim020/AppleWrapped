@@ -157,10 +157,6 @@ class TestOsascriptErrors:
 
 @pytest.mark.parametrize("changed", [short_column, reordered_ids, added_track])
 class TestLibraryChanged:
-    def test_default_policy_fails(self, changed):
-        with pytest.raises(library_reader.LibraryChangedError):
-            read(completed(changed()))
-
     def test_policy_declines(self, changed):
         with patch.object(
             library_reader, "handle_library_changed", return_value=False
@@ -180,6 +176,22 @@ class TestLibraryChanged:
 
         assert [c.args for c in policy.call_args_list] == [(1,), (2,)]
         assert len(payload["tracks"]) == 2
+
+
+class TestRetryPolicy:
+    def test_backs_off_exponentially_up_to_the_cap(self):
+        with patch.object(library_reader.time, "sleep") as sleep:
+            results = [library_reader.handle_library_changed(n) for n in range(1, 7)]
+
+        assert results == [True] * 5 + [False]
+        assert [c.args[0] for c in sleep.call_args_list] == [30, 60, 120, 240, 300]
+
+    def test_gives_up_after_five_retries(self):
+        changing = [completed(reordered_ids()) for _ in range(6)]
+
+        with patch.object(library_reader.time, "sleep"):
+            with pytest.raises(library_reader.LibraryChangedError):
+                read(*changing)
 
 
 class TestDeviceId:

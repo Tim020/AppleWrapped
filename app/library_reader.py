@@ -7,6 +7,7 @@ the columns as JSON. All validation and type conversion happens here in Python.
 
 import json
 import subprocess
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +17,9 @@ from app.logging_config import logger
 
 SCHEMA_VERSION = 1
 SOURCE = "apple_music"
+MAX_RETRIES = 5
+RETRY_BASE_SECONDS = 30
+RETRY_MAX_SECONDS = 5 * 60
 DEFAULT_DEVICE_ID_PATH = (
     Path.home() / "Library" / "Application Support" / "AppleWrapped" / "device_id"
 )
@@ -162,21 +166,14 @@ def _run_script(script):
 
 def handle_library_changed(attempt: int) -> bool:
     """
-    Decide what to do when the library changed while it was being read.
+    Wait and retry when the library changed while it was being read.
 
     Each property is fetched by its own Apple Event, so if tracks are added,
     removed or reordered in between, values can be attributed to the wrong
-    track. The data from that attempt is always discarded; this only decides
-    whether to read the whole library again.
+    track. The data from that attempt is always discarded.
 
-    Trade-offs:
-    - False (fail the run): nothing wrong is ever stored, but this snapshot is
-      lost, and plays are only attributed once a later run succeeds.
-    - True (retry): usually succeeds, as a read is short, but a library that
-      keeps changing (e.g. during a sync or bulk import) will keep failing.
-      There is no other limit on retries, so the policy must stop returning
-      True at some point or the run never ends. Waiting before returning True
-      gives a sync time to settle.
+    Retries up to MAX_RETRIES times, doubling the wait each time (30s, 1m, 2m,
+    4m, then the 5 minute cap) to give a sync or bulk import time to settle.
 
     Note that only changes to the set or order of tracks are detected. A play
     count or other value changing mid-read is not.
@@ -187,8 +184,13 @@ def handle_library_changed(attempt: int) -> bool:
     Returns:
         True to read the library again, False to fail the run
     """
-    # TODO: choose the retry policy. Failing loudly is the safe default.
-    return False
+    if attempt > MAX_RETRIES:
+        return False
+
+    delay = min(RETRY_BASE_SECONDS * 2 ** (attempt - 1), RETRY_MAX_SECONDS)
+    logger.info(f"Retrying library read in {delay}s ({attempt}/{MAX_RETRIES})")
+    time.sleep(delay)
+    return True
 
 
 def _read_columns():
