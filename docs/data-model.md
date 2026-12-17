@@ -42,14 +42,14 @@ A **library** is a set of counters that devices share. Macs using the same iClou
 
 ```json
 // user::u-7f3a
-{"type":"user","doc_version":1,"user_id":"u-7f3a","timezone":"Europe/London","created_at":"2030-01-01T09:00:00Z"}
+{"type":"user","doc_version":1,"user_id":"u-7f3a","timezone":"Europe/London","default_library_id":"l-01","created_at":"2030-01-01T09:00:00Z"}
 
 // device::u-7f3a::d-91c2   (token::{hash} holds only user_id and device_id)
 {"type":"device","user_id":"u-7f3a","device_id":"d-91c2","library_id":"l-01","token_hash":"ab12...","name":"Study Mac","revoked":false}
 
 // library::u-7f3a::l-01
 {"type":"library","user_id":"u-7f3a","library_id":"l-01",
- "baseline_at":"2030-01-01T09:00:00Z","last_complete_at":"2030-01-05T21:00:00Z"}
+ "baseline_at":"2030-01-01T09:00:00Z","last_complete_at":"2030-01-05T21:00:00Z","devices":["d-91c2"]}
 
 // track::u-7f3a::t-55aa
 {"type":"track","user_id":"u-7f3a","canonical_key":"track::u-7f3a::t-55aa",
@@ -85,7 +85,7 @@ A **library** is a set of counters that devices share. Macs using the same iClou
 {"type":"upload","user_id":"u-7f3a","device_id":"d-91c2","library_id":"l-01","source":"apple_music",
  "kind":"snapshot","collected_at":"2030-01-05T21:00:00Z","received_at":"2030-01-05T21:00:40Z",
  "schema_version":1,"sha256":"9c1e...","track_count":8200,"chunks":2,"complete":true,
- "window_start":"2030-01-04T21:00:00Z","status":"processed"}
+ "window_start":"2030-01-04T21:00:00Z","is_baseline":false,"first_for_device":false,"status":"processed"}
 ```
 
 `time_source` is `listener`, `played_date`, `skipped_date` or `scan` (no time reported, so the scan time is used). `count` is `delta` minus the number of `listened` events; without a listener they are equal.
@@ -118,10 +118,14 @@ Then `BUILD INDEX` for any still deferred, one statement per collection. Run wit
 ### Accepting an upload
 
 1. Resolve the token to `(user_id, device_id)`. The token decides the user; a different `device_id` in the body is rejected.
-2. Validate. Hash the canonical payload.
-3. If the header exists with the same hash and `status` is `processed`, return the stored result. A different hash gets 409.
-4. Write the gzipped chunks (5,000 tracks each), then the header with `status: "received"`. A header therefore implies all its chunks exist.
-5. Process. Uploads are processed one at a time per user, in `collected_at` order, by a single backend instance. On startup, resume any not `processed`.
+2. Validate. A `collected_at` more than a day in the future is rejected, because every later upload would then look late. Hash the canonical payload: the validated upload (timestamps normalised, empty strings as `null`, unknown fields dropped), tracks sorted by `persistent_id`, serialised as JSON with sorted keys. A repeated `persistent_id` is rejected.
+3. If the header exists with the same hash, return 200 whatever its `status`. A different hash gets 409.
+4. Write the gzipped chunks (5,000 tracks each), then the header with `status: "received"`, both with persist-to-majority durability. A header therefore implies all its chunks exist. **Return 200 now**: it means stored, not processed. A 50,000-track library takes too long to process within a request.
+5. Process in the background. Uploads are processed one at a time per user, by a single backend instance: any already started first, then in `collected_at` order. A failure is retried with backoff and holds back that user's later uploads. On startup, resume any still `received`. The query filters on `user_id IS NOT MISSING` so that it can use `ix_uploads` across users.
+
+`status` is `received`, `processed`, `late`, or `stored` (kept but never processed: incomplete, before the baseline).
+
+When processing of an upload first starts, `window_start`, `is_baseline` and `first_for_device` are saved on its header, so that a retry decides the same way. `first_for_device` means the library has a baseline and the device is not in the library's `devices`, which is extended when a complete upload is processed.
 
 For each track, write records first, then state (with CAS). Then advance the library, then set the header to `processed`. A crash at any point is fixed by running the upload again: existing record keys are ignored.
 
@@ -131,9 +135,13 @@ For each track, write records first, then state (with CAS). Then advance the lib
 2. Otherwise build `match_key` from normalised name, artist, album, album_artist, disc number, track number and duration rounded to whole seconds. From the match document, take a track that no other entry in this upload already maps to. If several qualify, take the one whose `high` is closest to the reported count.
 3. Otherwise create a track. `track_id` is a UUIDv5 of the alias key, so a retry creates the same one.
 
+Before step 2, a track that already has that UUIDv5 is used: an interrupted run created it. Tracks are written before match documents, and match documents before aliases. A candidate from a match document counts only if its current metadata still gives that `match_key`.
+
+If two entries in one upload alias the same track (a removed copy returned after its replacement had been matched to it), the entry the state knows keeps it. The other is given a new track (UUIDv5 of its alias key plus `::split`), so their counts do not alternate on one state.
+
 Persistent IDs are **not** assumed to match between Macs. We found no Apple documentation either way, only conflicting forum reports.
 
-Changed track metadata is applied if its `collected_at` is newer than `metadata_at`, which records the last change.
+Changed track metadata is applied if its `collected_at` is newer than `metadata_at`, which records the last change. A value that has become null is applied too.
 
 ### Completeness, baseline and order
 
@@ -143,7 +151,7 @@ Changed track metadata is applied if its `collected_at` is newer than `metadata_
 - After it, incomplete uploads are processed, but do not advance `last_complete_at`.
 - A track missing from a snapshot changes nothing.
 - An upload not yet started (no `window_start` on its header) with `collected_at` at or before `last_complete_at` is stored with `status: "late"` and creates no records. A rebuild (section 6) includes it in order.
-- A device's first upload to a library that already has a baseline only records what that device sees and raises `high`. The exception is a track whose `played_date` or `skipped_date` is after `last_complete_at` and whose count exceeds `high`: that creates one record with a `delta` of 1.
+- A device's first upload to a library that already has a baseline only records what that device sees and raises `high`. The exception is a track whose `played_date` or `skipped_date` is after `last_complete_at` and whose count exceeds `high`: that creates one record with a `delta` of 1. This rule takes precedence over "track with no state" below: with no state, `high` counts as 0, and `date_added` is ignored.
 
 `window_start` is the library's `last_complete_at` when the upload is first processed, saved on the header so a retry gets the same value.
 
@@ -158,10 +166,14 @@ The device's epoch is **current** when it equals the library's `epoch`, and **ol
 | current | `c > high` and `c > seen` | One record with `delta = c - high`. Set `high = c`. |
 | current | `c <= high` and `c >= seen` | No records. A second Mac reporting synced plays lands here, so they are not counted twice. |
 | current | `c < seen` | Possible reset. Set `drop_at` and `drop_count = c`, keeping `seen`. |
-| current, reset pending | next complete snapshot still below `seen` | `epoch += 1`, `high = drop_count`, then apply the first row, so plays made between the two snapshots are kept. |
+| current, reset pending | a later complete snapshot still below `seen` | `epoch += 1`, move the device to it, `high = drop_count`; if `c > high`, one record with `delta = c - high` and `high = c`. Plays made between the two snapshots are kept. |
 | old | `c >= seen` | Not yet synced. Record `seen = c`, **keep the old epoch**, no records. Its plays reach other devices through iCloud. |
 | old | `c < seen` | It has synced the reset. Move it to the current epoch, then compare `c` with `high` only (new plays if higher). |
 | any | The device's `persistent_id` for the track changed and `c < high` | Track was re-added: `epoch += 1` at once, `high = 0` if `date_added > window_start` (so all `c` plays are new), else `high = c`. |
+
+Only complete snapshots set or confirm a pending reset. Confirming needs a `collected_at` later than `drop_at`, so running the same upload again does not confirm its own drop. In the last row, when `high = c` there is nothing to record.
+
+A counter (play or skip) that has only ever been reported as null is treated like a track with no state, not as zero.
 
 A device with no `seen` value starts in the current epoch with `seen = -1`. Record `seen = c` after each row, except while a reset is pending. A count back at or above `seen` cancels a pending reset. A device's epoch only moves forward in the sixth row (or when it applies a reset itself).
 
@@ -183,6 +195,8 @@ A record has one time, which is the time of the latest play or skip in it:
 
 - If `played_date` is later than the stored `last_date` and no later than `collected_at`, `occurred_at` is that date and `time_source` is `played_date`. This also dates plays that reach iCloud late.
 - Otherwise `occurred_at` is `collected_at` and `time_source` is `scan`.
+
+A reported date later than `collected_at` is ignored. `last_date` advances whenever a later date is reported, with or without a new record. With no stored `last_date`, a `played_date` before the window pulls `window_start` back to that date itself.
 
 Reports put the whole `count` at `occurred_at`. The other plays in the record happened at some earlier point between `window_start` and then; `window_start` is pulled back to the stored `last_date` if `played_date` predates the window. A window that crosses a month or year boundary therefore counts towards the later one. More frequent scans narrow the windows. Skips are dated the same way, from `skipped_date`.
 
@@ -298,7 +312,7 @@ Migrations are numbered Python functions, like DigiScript's Alembic revisions. M
 
 None is needed to start. The format is unchanged above.
 
-- **P1:** add `library_track_count` (what Music reports before the scan), so partial scans can be detected. Sent with `schema_version` 2.
+- **P1 (deferred: the format is fixed at version 1):** add `library_track_count` (what Music reports before the scan), so partial scans can be detected. Sent with `schema_version` 2.
 - **P2:** define `media_kind` values, so reports can exclude podcasts and audiobooks. Until then nothing is filtered.
 - **P3:** define the listener batch format when the spike finishes; section 4 assumes `event_id` is a client-generated UUID that is kept across retries.
 
@@ -307,7 +321,7 @@ None is needed to start. The format is unchanged above.
 | # | Decision | Recommendation |
 |---|---|---|
 | 1 | Do two Macs on one iCloud library report the same persistent ID and the same metadata? | Deferred: one Mac for now. Test before adding a second. |
-| 2 | Add `library_track_count` (P1)? | Yes, before #7 is built. |
+| 2 | Add `library_track_count` (P1)? | Deferred. #7 was built against version 1, so every upload is taken as complete. |
 | 3 | When is a falling count a real reset? | Two complete snapshots from the same device, as above. |
 | 4 | How long to keep raw snapshots? | Decided: 6 months, expired by TTL. |
 | 5 | Is `played_date` the time of play for plays made on other devices? | Treat it as such, and check with manual test 4 of the capture spike (#17) before relying on it. |
