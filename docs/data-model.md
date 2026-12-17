@@ -6,8 +6,8 @@ It replaces the layout in `app/database/couchbase_backend.py` (`tracks`, `snapsh
 
 ## 1. Principles
 
-- **One document per play or skip.** Totals are queries over events. There are no daily roll-ups.
-- **Raw uploads are the source of truth.** Events and track state are derived from them and can be rebuilt.
+- **One record per track per scan, only when a count rises.** A record says "this track gained `count` plays (or skips) in this window, the latest at `occurred_at`". Plays and skips are separate records, because each has its own time. Totals are sums over records. There are no daily roll-ups and no guessed per-play times.
+- **Raw uploads are the source of truth.** Records and track state are derived from them and can be rebuilt.
 - **Deterministic keys** make every write safe to repeat. No multi-document transactions are used.
 - **Every user document has `user_id`**, in the key and in the body. Every index leads on it.
 - **Timestamps** are UTC strings in exactly `YYYY-MM-DDTHH:MM:SSZ` form, so string comparison is time order. Ingest normalises to this.
@@ -28,8 +28,8 @@ Bucket `apple_wrapped`, scope `app`, six collections. Scopes and collections are
 | | alias (source ID to track) | `alias::{user_id}::{source}::{device_id}::{persistent_id}` |
 | | match (metadata to tracks) | `match::{user_id}::{sha256(match_key)}` |
 | `state` | counter state per library and track | `state::{user_id}::{library_id}::{track_id}` |
-| `events` | play or skip from a counter | `{kind}::{user_id}::{library_id}::{track_id}::{epoch}::{n}` |
-| | play from a listener, not yet seen by a scan | `listen::{user_id}::{event_id}` |
+| `records` | plays or skips found by a scan | `{kind}::{user_id}::{library_id}::{track_id}::{epoch}::{high}` |
+| | one play or skip from a listener (later) | `listen::{user_id}::{event_id}` |
 | `uploads` | upload header | `upload::{user_id}::{device_id}::{source}::{collected_at}` |
 | | raw payload chunk (binary) | `raw::{user_id}::{device_id}::{source}::{collected_at}::{i}` |
 | `meta` | layout version, migration lock (no `user_id`) | `layout`, `migration_lock` |
@@ -73,12 +73,13 @@ A **library** is a set of counters that devices share. Macs using the same iClou
    "play":{"seen":14,"epoch":0,"drop_at":null,"drop_count":null},
    "skip":{"seen":1,"epoch":0,"drop_at":null,"drop_count":null}}}}
 
-// play::u-7f3a::l-01::t-55aa::0::14
-{"type":"event","doc_version":1,"user_id":"u-7f3a","kind":"play","source":"apple_music",
- "track_key":"track::u-7f3a::t-55aa","library_id":"l-01","epoch":0,"n":14,
- "occurred_at":"2030-01-05T20:11:00Z","time_source":"played_date","exact":true,
+// play::u-7f3a::l-01::t-55aa::0::14   (the count went from 11 to 14)
+{"type":"record","doc_version":1,"user_id":"u-7f3a","kind":"play","source":"apple_music",
+ "track_key":"track::u-7f3a::t-55aa","library_id":"l-01","epoch":0,"high":14,
+ "delta":3,"listened":[],"count":3,
+ "occurred_at":"2030-01-05T20:11:00Z","time_source":"played_date",
  "window_start":"2030-01-04T21:00:00Z","window_end":"2030-01-05T21:00:00Z",
- "event_id":null,"upload_key":"upload::u-7f3a::d-91c2::apple_music::2030-01-05T21:00:00Z","calc_version":1}
+ "upload_key":"upload::u-7f3a::d-91c2::apple_music::2030-01-05T21:00:00Z","calc_version":1}
 
 // upload::u-7f3a::d-91c2::apple_music::2030-01-05T21:00:00Z
 {"type":"upload","user_id":"u-7f3a","device_id":"d-91c2","library_id":"l-01","source":"apple_music",
@@ -87,7 +88,7 @@ A **library** is a set of counters that devices share. Macs using the same iClou
  "window_start":"2030-01-04T21:00:00Z","status":"processed"}
 ```
 
-`time_source` is `listener`, `played_date`, `skipped_date` or `inferred`. `exact` is false only for `inferred`.
+`time_source` is `listener`, `played_date`, `skipped_date` or `scan` (no time reported, so the scan time is used). `count` is `delta` minus the number of `listened` events; without a listener they are equal.
 
 ### Album grouping (#4)
 
@@ -103,9 +104,8 @@ album_key          = lower(trim(album)) + U+001F + lower(trim(album_artist_group
 No primary indexes. Collections accessed only by key (`accounts`, `meta`) have none.
 
 ```sql
-CREATE INDEX IF NOT EXISTS ix_events_time  ON events(user_id, kind, occurred_at, track_key, exact) WITH {"defer_build":true};
-CREATE INDEX IF NOT EXISTS ix_events_track ON events(user_id, track_key, kind, occurred_at) WITH {"defer_build":true};
-CREATE INDEX IF NOT EXISTS ix_events_eid   ON events(user_id, event_id) WHERE event_id IS NOT NULL WITH {"defer_build":true};
+CREATE INDEX IF NOT EXISTS ix_records_time  ON records(user_id, kind, occurred_at, track_key, `count`, time_source) WITH {"defer_build":true};
+CREATE INDEX IF NOT EXISTS ix_records_track ON records(user_id, track_key, kind, occurred_at) WITH {"defer_build":true};
 CREATE INDEX IF NOT EXISTS ix_tracks_added ON tracks(user_id, date_added) WHERE type = "track" WITH {"defer_build":true};
 CREATE INDEX IF NOT EXISTS ix_state_user   ON state(user_id, library_id) WITH {"defer_build":true};
 CREATE INDEX IF NOT EXISTS ix_uploads      ON uploads(user_id, library_id, collected_at, status) WHERE type = "upload" WITH {"defer_build":true};
@@ -123,7 +123,7 @@ Then `BUILD INDEX` for any still deferred, one statement per collection. Run wit
 4. Write the gzipped chunks (5,000 tracks each), then the header with `status: "received"`. A header therefore implies all its chunks exist.
 5. Process. Uploads are processed one at a time per user, in `collected_at` order, by a single backend instance. On startup, resume any not `processed`.
 
-For each track, write events first, then state (with CAS). Then advance the library, then set the header to `processed`. A crash at any point is fixed by running the upload again: existing event keys are ignored.
+For each track, write records first, then state (with CAS). Then advance the library, then set the header to `processed`. A crash at any point is fixed by running the upload again: existing record keys are ignored.
 
 ### Which track is it?
 
@@ -138,12 +138,12 @@ Changed track metadata is applied if its `collected_at` is newer than `metadata_
 ### Completeness, baseline and order
 
 - A snapshot is **complete** if its track count equals the library size (proposal P1; until then every accepted upload is taken as complete, so the device must not send partial scans).
-- The first complete snapshot of a library is the **baseline**: it sets state and creates no events.
+- The first complete snapshot of a library is the **baseline**: it sets state and creates no records.
 - Before the baseline, incomplete uploads are stored but not processed.
 - After it, incomplete uploads are processed, but do not advance `last_complete_at`.
 - A track missing from a snapshot changes nothing.
-- An upload not yet started (no `window_start` on its header) with `collected_at` at or before `last_complete_at` is stored with `status: "late"` and creates no events. A rebuild (section 6) includes it in order.
-- A device's first upload to a library that already has a baseline only records what that device sees and raises `high`. The exception is a track whose `played_date` or `skipped_date` is after `last_complete_at` and whose count exceeds `high`: that creates one event (`n = c`).
+- An upload not yet started (no `window_start` on its header) with `collected_at` at or before `last_complete_at` is stored with `status: "late"` and creates no records. A rebuild (section 6) includes it in order.
+- A device's first upload to a library that already has a baseline only records what that device sees and raises `high`. The exception is a track whose `played_date` or `skipped_date` is after `last_complete_at` and whose count exceeds `high`: that creates one record with a `delta` of 1.
 
 `window_start` is the library's `last_complete_at` when the upload is first processed, saved on the header so a retry gets the same value.
 
@@ -155,11 +155,11 @@ The device's epoch is **current** when it equals the library's `epoch`, and **ol
 
 | Device epoch | Case | Action |
 |---|---|---|
-| current | `c > high` and `c > seen` | New plays `n = high+1 .. c`. Set `high = c`. |
-| current | `c <= high` and `c >= seen` | No events. A second Mac reporting synced plays lands here, so they are not counted twice. |
+| current | `c > high` and `c > seen` | One record with `delta = c - high`. Set `high = c`. |
+| current | `c <= high` and `c >= seen` | No records. A second Mac reporting synced plays lands here, so they are not counted twice. |
 | current | `c < seen` | Possible reset. Set `drop_at` and `drop_count = c`, keeping `seen`. |
 | current, reset pending | next complete snapshot still below `seen` | `epoch += 1`, `high = drop_count`, then apply the first row, so plays made between the two snapshots are kept. |
-| old | `c >= seen` | Not yet synced. Record `seen = c`, **keep the old epoch**, no events. Its plays reach other devices through iCloud. |
+| old | `c >= seen` | Not yet synced. Record `seen = c`, **keep the old epoch**, no records. Its plays reach other devices through iCloud. |
 | old | `c < seen` | It has synced the reset. Move it to the current epoch, then compare `c` with `high` only (new plays if higher). |
 | any | The device's `persistent_id` for the track changed and `c < high` | Track was re-added: `epoch += 1` at once, `high = 0` if `date_added > window_start` (so all `c` plays are new), else `high = c`. |
 
@@ -169,32 +169,32 @@ Two Macs playing the same track before iCloud has merged their counts are counte
 
 **Write only what changed.** A state document is written only when a value in it changes, and a track document only when its metadata changes. Per-scan "last seen" is the upload header, not a field on every track.
 
-The epoch is part of the event key, so plays after a reset do not collide with earlier ones.
+The epoch is part of the record key, so plays after a reset do not collide with earlier ones. `high` makes the key repeatable: a retry computes the same one.
 
 **Track with no state, after the baseline:**
 
-- `date_added > window_start`: all `c` plays are new (`n = 1 .. c`).
-- Otherwise, if `played_date > window_start`: one new play (`n = c`), the rest is old history.
+- `date_added > window_start`: all `c` plays are new (`delta = c`).
+- Otherwise, if `played_date > window_start`: one new play (`delta = 1`), the rest is old history.
 - Otherwise: baseline only.
 
 ### Dating (#2)
 
-For `k` new plays:
+A record has one time, which is the time of the latest play or skip in it:
 
-- If `played_date` is later than the stored `last_date` and no later than `collected_at`, the last play (`n = c`) gets it: `time_source: "played_date"`, `exact: true`. This also dates plays that reach iCloud late.
-- All others get `time_source: "inferred"`, `exact: false`, and `occurred_at` = that `played_date`, or `collected_at` if there is none. This is the latest they could have happened. `window_start` records the earliest, and is pulled back to the stored `last_date` if `played_date` predates the window.
+- If `played_date` is later than the stored `last_date` and no later than `collected_at`, `occurred_at` is that date and `time_source` is `played_date`. This also dates plays that reach iCloud late.
+- Otherwise `occurred_at` is `collected_at` and `time_source` is `scan`.
 
-Several plays between two scans therefore give `k` events: at most one exact, the rest inferred. More frequent scans narrow the windows.
+Reports put the whole `count` at `occurred_at`. The other plays in the record happened at some earlier point between `window_start` and then; `window_start` is pulled back to the stored `last_date` if `played_date` predates the window. A window that crosses a month or year boundary therefore counts towards the later one. More frequent scans narrow the windows. Skips are dated the same way, from `skipped_date`.
 
 ### Listener events (later)
 
-A listener reports `{event_id, persistent_id, kind, occurred_at}`. Batches are stored in `uploads` like snapshots (`kind: "listen"`). Each play must end up as **one** event:
+A listener reports `{event_id, persistent_id, kind, occurred_at}`. Batches are stored in `uploads` like snapshots (`kind: "listen"`). Each event becomes its own record with `count: 1` and `time_source: "listener"`, so it shows in reports immediately. The counter will report the same play, so the scan record gives up one:
 
-- **Duplicate:** an `event_id` already present (key lookup, then `ix_events_eid`) is ignored.
-- **Listener first:** if a counter event for the same track, without an `event_id`, has a window containing the time, upgrade it (`occurred_at`, `exact: true`, `time_source: "listener"`, `event_id`). Otherwise store `listen::...`, which counts in reports immediately.
-- **Scan later:** before creating ordinal `n`, skip it if an event already has that `n`. Otherwise claim the oldest unclaimed `listen::` event for the track with `occurred_at <= collected_at`, by setting its `library_id`, `epoch` and `n`. Create a new event only if there is none. These lookups use `ix_events_track` with `request_plus`. When `played_date` is within two track lengths of a listener event, that event is claimed for `n = c`.
+- **Duplicate:** an `event_id` already present is ignored (key lookup).
+- **Listener first:** when a scan writes a record, it adds the ids of unmatched listener records for that track and kind (`occurred_at <= collected_at`, at most `delta`) to `listened`, sets `count = delta - len(listened)`, and marks them `matched_to` its key. A retry picks up those already marked with its key.
+- **Scan first:** if a scan record with `count > 0` has a window containing the event time, add the `event_id` to its `listened` (with CAS), reduce `count`, and set `matched_to` on the listener record.
 
-A listener event that never appears in the counter stays as a play. If iCloud delivers a count after a newer listener play, the claim can pair the wrong two events; totals stay right.
+Lookups use `ix_records_track` with `request_plus`. A listener event that never appears in the counter stays as a play. If iCloud delivers a count after a newer listener play, the wrong pair can be matched; totals stay right.
 
 ## 5. Report queries
 
@@ -202,36 +202,36 @@ Parameters: `$user`, `$from` (inclusive), `$to` (exclusive), `$limit`. The API t
 
 ```sql
 -- Overview
-SELECT SUM(CASE WHEN e.kind="play" THEN 1 ELSE 0 END) AS total_plays,
-       SUM(CASE WHEN e.kind="skip" THEN 1 ELSE 0 END) AS total_skips,
-       SUM(CASE WHEN e.kind="play" AND e.exact=FALSE THEN 1 ELSE 0 END) AS inferred_plays,
+SELECT SUM(CASE WHEN e.kind="play" THEN e.`count` ELSE 0 END) AS total_plays,
+       SUM(CASE WHEN e.kind="skip" THEN e.`count` ELSE 0 END) AS total_skips,
+       SUM(CASE WHEN e.kind="play" AND e.`count`>0 AND e.time_source!="scan" THEN 1 ELSE 0 END) AS timed_plays,
        COUNT(DISTINCT CASE WHEN e.kind="play" THEN t.canonical_key END) AS unique_tracks,
-       SUM(CASE WHEN e.kind="play" THEN IFMISSINGORNULL(t.duration,0) ELSE 0 END) AS total_time
-FROM events e JOIN tracks t ON KEYS e.track_key
-WHERE e.user_id=$user AND e.kind IN ["play","skip"] AND e.occurred_at>=$from AND e.occurred_at<$to;
+       SUM(CASE WHEN e.kind="play" THEN e.`count` * IFMISSINGORNULL(t.duration,0) ELSE 0 END) AS total_time
+FROM records e JOIN tracks t ON KEYS e.track_key
+WHERE e.user_id=$user AND e.kind IN ["play","skip"] AND e.occurred_at>=$from AND e.occurred_at<$to AND e.`count`>0;
 
 -- Top songs (most skipped: e.kind="skip")
-SELECT c.name, c.artist, COUNT(*) AS plays
-FROM events e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
-WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to
+SELECT c.name, c.artist, SUM(e.`count`) AS plays
+FROM records e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
+WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to AND e.`count`>0
 GROUP BY META(c).id, c.name, c.artist
-ORDER BY COUNT(*) DESC, c.name LIMIT $limit;
+ORDER BY SUM(e.`count`) DESC, c.name LIMIT $limit;
 
 -- Top artists (genres: replace c.artist with c.genre)
-SELECT c.artist, COUNT(*) AS plays
-FROM events e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
-WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to
+SELECT c.artist, SUM(e.`count`) AS plays
+FROM records e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
+WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to AND e.`count`>0
   AND c.artist IS NOT NULL
 GROUP BY c.artist
-ORDER BY COUNT(*) DESC, c.artist LIMIT $limit;
+ORDER BY SUM(e.`count`) DESC, c.artist LIMIT $limit;
 
 -- Top albums
-SELECT MIN(c.album) AS album, MIN(c.album_artist_group) AS artist, COUNT(*) AS plays
-FROM events e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
-WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to
+SELECT MIN(c.album) AS album, MIN(c.album_artist_group) AS artist, SUM(e.`count`) AS plays
+FROM records e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
+WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to AND e.`count`>0
   AND c.album_key IS NOT NULL
 GROUP BY c.album_key
-ORDER BY COUNT(*) DESC, MIN(c.album) LIMIT $limit;
+ORDER BY SUM(e.`count`) DESC, MIN(c.album) LIMIT $limit;
 
 -- New discoveries
 SELECT RAW COUNT(DISTINCT canonical_key) FROM tracks
@@ -241,7 +241,7 @@ WHERE type="track" AND user_id=$user AND date_added>=$from AND date_added<$to;
 SELECT RAW COUNT(*) FROM tracks WHERE type="track" AND user_id=$user AND date_added IS NOT MISSING;
 SELECT RAW COUNT(*) FROM uploads WHERE type="upload" AND user_id=$user AND library_id IS NOT MISSING;
 SELECT MIN(occurred_at) AS earliest, MAX(occurred_at) AS latest
-FROM events WHERE user_id=$user AND kind="play" AND occurred_at IS NOT MISSING;
+FROM records WHERE user_id=$user AND kind="play" AND occurred_at IS NOT MISSING;
 ```
 
 Tests for #4: two artists with an album of the same title stay separate; a compilation with several artists and no album artist is one album. Run `EXPLAIN` on each query and confirm it uses the intended index.
@@ -264,9 +264,9 @@ A Mac that is often off scans less than this. Retention (a daily backend job, no
 - Keep every snapshot for 90 days, then the last complete one of each week.
 - Always keep baseline and first-per-device snapshots, and all listener batches.
 
-Events are far smaller: 20,000 a year at about 600 bytes is about 12 MB.
+Records are far smaller: there is at most one per play or skip, so 20,000 a year at about 600 bytes is at most about 12 MB.
 
-**Rebuild** (after the delta logic changes): delete the user's `events` and `state`, then replay the retained uploads in `collected_at` order. Tracks, aliases and manual merges are kept, so IDs are stable. Reports are incomplete while it runs. Where snapshots have been thinned, rebuilt windows are wider and some `played_date` values are lost, so **a rebuild loses some timing detail**. Back up first.
+**Rebuild** (after the delta logic changes): delete the user's `records` and `state`, then replay the retained uploads in `collected_at` order. Tracks, aliases and manual merges are kept, so IDs are stable. Reports are incomplete while it runs. Where snapshots have been thinned, rebuilt windows are wider and some `played_date` values are lost, so **a rebuild loses some timing detail**. Back up first.
 
 ## 7. Bootstrap and migrations
 
@@ -313,7 +313,7 @@ None is needed to start. The format is unchanged above.
 | 2 | Add `library_track_count` (P1)? | Yes, before #7 is built. |
 | 3 | When is a falling count a real reset? | Two complete snapshots from the same device, as above. |
 | 4 | How long to keep raw snapshots? | All for 90 days, then weekly. Keep everything longer if the NAS has room and scans are daily. |
-| 5 | Time given to inferred plays | Latest possible time, with the window stored. Spreading them across the window looks smoother but invents listening times. |
+| 5 | Is `played_date` the time of play for plays made on other devices? | Treat it as such, and check with manual test 4 of the capture spike (#17) before relying on it. |
 | 6 | Couchbase version | `community-7.6.2` unless the NAS CPU has AVX2 or is ARM, then 8.0.x. Check the support dates for 7.6 first (not verified here). |
 | 7 | Who initialises the Couchbase node? | A one-off Compose init step, leaving the backend to manage bucket and below. |
 | 8 | Exclude skips and podcasts from "listening time"? | Skips yes (as above). Podcasts once P2 is settled. |
