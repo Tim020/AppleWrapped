@@ -7,7 +7,7 @@ It replaces the layout in `app/database/couchbase_backend.py` (`tracks`, `snapsh
 ## 1. Principles
 
 - **One record per track per scan, only when a count rises.** A record says "this track gained `count` plays (or skips) in this window, the latest at `occurred_at`". Plays and skips are separate records, because each has its own time. Totals are sums over records. There are no daily roll-ups and no guessed per-play times.
-- **Raw uploads are the source of truth.** Records and track state are derived from them and can be rebuilt.
+- **Raw uploads are kept for 6 months.** Within that time, records and track state can be rebuilt from them.
 - **Deterministic keys** make every write safe to repeat. No multi-document transactions are used.
 - **Every user document has `user_id`**, in the key and in the body. Every index leads on it.
 - **Timestamps** are UTC strings in exactly `YYYY-MM-DDTHH:MM:SSZ` form, so string comparison is time order. Ingest normalises to this.
@@ -250,23 +250,20 @@ Tests for #4: two artists with an album of the same title stay separate; a compi
 
 A raw payload is split into gzipped binary chunks of 5,000 tracks. One whole document could exceed the [20 MB document limit](https://docs.couchbase.com/server/current/learn/clusters-and-availability/size-limitations.html): at an estimated 500 bytes per track that happens near 40,000 tracks. Compression is done by the backend because Couchbase documents [compression as Enterprise-only](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/compression.html).
 
-Estimated size per year, assuming gzip shrinks the JSON about 5 times (measure with real data):
+Estimated size, assuming gzip shrinks the JSON about 5 times (measure with real data):
 
-| Library | One snapshot (raw / gzip) | Scans | Per year if all kept | Held under the retention policy below |
-|---|---|---|---|---|
-| 10,000 tracks | 5 MB / 1 MB | daily | 0.4 GB | 0.1 GB + 0.05 GB a year |
-| 10,000 tracks | 5 MB / 1 MB | hourly | 9 GB | 2.2 GB + 0.05 GB a year |
-| 50,000 tracks | 25 MB / 5 MB | daily | 1.8 GB | 0.5 GB + 0.26 GB a year |
-| 50,000 tracks | 25 MB / 5 MB | hourly | 44 GB | 11 GB + 0.26 GB a year |
+| Library | One snapshot (raw / gzip) | Scans | Held over 6 months |
+|---|---|---|---|
+| 10,000 tracks | 5 MB / 1 MB | daily | 0.2 GB |
+| 10,000 tracks | 5 MB / 1 MB | hourly | 4.4 GB |
+| 50,000 tracks | 25 MB / 5 MB | daily | 0.9 GB |
+| 50,000 tracks | 25 MB / 5 MB | hourly | 22 GB |
 
-A Mac that is often off scans less than this. Retention (a daily backend job, not TTL):
+**Retention** uses Couchbase document expiry (TTL), so there is no cleanup job. Each `raw::` chunk is written with an expiry of 183 days (configurable). Upload headers are small and do not expire, so upload history and stats stay complete. The expiry is set per document, not on the collection, so headers are unaffected.
 
-- Keep every snapshot for 90 days, then the last complete one of each week.
-- Always keep baseline and first-per-device snapshots, and all listener batches.
+Records are far smaller: there is at most one per play or skip, so 20,000 a year at about 600 bytes is at most about 12 MB. They do not expire.
 
-Records are far smaller: there is at most one per play or skip, so 20,000 a year at about 600 bytes is at most about 12 MB.
-
-**Rebuild** (after the delta logic changes): delete the user's `records` and `state`, then replay the retained uploads in `collected_at` order. Tracks, aliases and manual merges are kept, so IDs are stable. Reports are incomplete while it runs. Where snapshots have been thinned, rebuilt windows are wider and some `played_date` values are lost, so **a rebuild loses some timing detail**. Back up first.
+**Rebuild** (after the delta logic changes) can only reach back as far as the raw uploads. Take the oldest complete upload that still has all its chunks as the starting point: keep records from uploads up to and including it, delete later ones, reset `state` from its counts (keeping each track's highest `epoch`), then replay the later uploads in `collected_at` order. Tracks, aliases and manual merges are kept, so IDs are stable. Records older than the starting point stay as first calculated. Reports are incomplete while it runs. Back up first.
 
 ## 7. Bootstrap and migrations
 
@@ -312,7 +309,7 @@ None is needed to start. The format is unchanged above.
 | 1 | Do two Macs on one iCloud library report the same persistent ID and the same metadata? | Deferred: one Mac for now. Test before adding a second. |
 | 2 | Add `library_track_count` (P1)? | Yes, before #7 is built. |
 | 3 | When is a falling count a real reset? | Two complete snapshots from the same device, as above. |
-| 4 | How long to keep raw snapshots? | All for 90 days, then weekly. Keep everything longer if the NAS has room and scans are daily. |
+| 4 | How long to keep raw snapshots? | Decided: 6 months, expired by TTL. |
 | 5 | Is `played_date` the time of play for plays made on other devices? | Treat it as such, and check with manual test 4 of the capture spike (#17) before relying on it. |
 | 6 | Couchbase version | Decided: the existing Couchbase 8 cluster. Develop and test against 8.0.x. |
 | 7 | Who initialises the Couchbase node? | Decided: the cluster already exists. The backend manages the bucket and everything below it. |
