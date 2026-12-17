@@ -57,7 +57,7 @@ A **library** is a set of counters that devices share. Macs using the same iClou
  "compilation":false,"album_key":"night ferry\u001fthe example band","album_artist_group":"The Example Band",
  "genre":"Indie","year":2028,"duration":214.3,"track_number":3,"disc_number":1,"media_kind":"song",
  "date_added":"2029-11-02T18:20:00Z","rating":80,"favorited":true,"disliked":false,
- "first_seen":"2030-01-01T09:00:00Z","last_seen":"2030-01-05T21:00:00Z","metadata_at":"2030-01-05T21:00:00Z"}
+ "first_seen":"2030-01-01T09:00:00Z","metadata_at":"2030-01-01T09:00:00Z"}
 
 // alias::u-7f3a::apple_music::d-91c2::0A1B2C3D4E5F6071
 {"type":"alias","user_id":"u-7f3a","source":"apple_music","track_id":"t-55aa"}
@@ -70,7 +70,8 @@ A **library** is a set of counters that devices share. Macs using the same iClou
  "play":{"high":14,"epoch":0,"last_date":"2030-01-05T20:11:00Z"},
  "skip":{"high":1,"epoch":0,"last_date":null},
  "devices":{"d-91c2":{"persistent_id":"0A1B2C3D4E5F6071",
-   "play":{"seen":14,"epoch":0,"drop_at":null},"skip":{"seen":1,"epoch":0,"drop_at":null}}}}
+   "play":{"seen":14,"epoch":0,"drop_at":null,"drop_count":null},
+   "skip":{"seen":1,"epoch":0,"drop_at":null,"drop_count":null}}}}
 
 // play::u-7f3a::l-01::t-55aa::0::14
 {"type":"event","doc_version":1,"user_id":"u-7f3a","kind":"play","source":"apple_music",
@@ -132,7 +133,7 @@ For each track, write events first, then state (with CAS). Then advance the libr
 
 Persistent IDs are **not** assumed to match between Macs. We found no Apple documentation either way, only conflicting forum reports.
 
-The newest `collected_at` wins for track metadata (`metadata_at`).
+Changed track metadata is applied if its `collected_at` is newer than `metadata_at`, which records the last change.
 
 ### Completeness, baseline and order
 
@@ -150,16 +151,23 @@ The newest `collected_at` wins for track metadata (`metadata_at`).
 
 Play and skip are handled alike, each with its own `high`, `epoch` and `last_date`. A null count is ignored. For a device's count `c`, where `seen` is that device's previous value:
 
-| Case | Action |
-|---|---|
-| `c > high` and `c > seen` | New plays `n = high+1 .. c`. Set `high = c`. |
-| `c <= high` and `c >= seen` | Nothing. A second Mac reporting synced plays lands here, so they are not counted twice. |
-| `c > high` and `c == seen` | Nothing. A Mac that has not yet synced a reset. |
-| `c < seen`, device `epoch` current | Possible reset. Set `drop_at`. If the next complete snapshot from this device is still below the old `seen`, do `epoch += 1`, `high = c`. No events. |
-| `c < seen`, device `epoch` old | Another device already applied the reset. Just record `c`. |
-| Device's `persistent_id` for the track changed and `c < seen` | Track was re-added: reset at once, then count from 0 if `date_added > window_start`. |
+The device's epoch is **current** when it equals the library's `epoch`, and **old** after another device has applied a reset.
 
-A device with no `seen` value uses `seen = -1`. Always record `seen = c` and the current `epoch`, except while a reset is pending. A count back at or above `seen` cancels a pending reset.
+| Device epoch | Case | Action |
+|---|---|---|
+| current | `c > high` and `c > seen` | New plays `n = high+1 .. c`. Set `high = c`. |
+| current | `c <= high` and `c >= seen` | No events. A second Mac reporting synced plays lands here, so they are not counted twice. |
+| current | `c < seen` | Possible reset. Set `drop_at` and `drop_count = c`, keeping `seen`. |
+| current, reset pending | next complete snapshot still below `seen` | `epoch += 1`, `high = drop_count`, then apply the first row, so plays made between the two snapshots are kept. |
+| old | `c >= seen` | Not yet synced. Record `seen = c`, **keep the old epoch**, no events. Its plays reach other devices through iCloud. |
+| old | `c < seen` | It has synced the reset. Move it to the current epoch, then compare `c` with `high` only (new plays if higher). |
+| any | The device's `persistent_id` for the track changed and `c < high` | Track was re-added: `epoch += 1` at once, `high = 0` if `date_added > window_start` (so all `c` plays are new), else `high = c`. |
+
+A device with no `seen` value starts in the current epoch with `seen = -1`. Record `seen = c` after each row, except while a reset is pending. A count back at or above `seen` cancels a pending reset. A device's epoch only moves forward in the sixth row (or when it applies a reset itself).
+
+Two Macs playing the same track before iCloud has merged their counts are counted once until the merged count arrives. That is expected.
+
+**Write only what changed.** A state document is written only when a value in it changes, and a track document only when its metadata changes. Per-scan "last seen" is the upload header, not a field on every track.
 
 The epoch is part of the event key, so plays after a reset do not collide with earlier ones.
 
@@ -244,10 +252,12 @@ A raw payload is split into gzipped binary chunks of 5,000 tracks. One whole doc
 
 Estimated size per year, assuming gzip shrinks the JSON about 5 times (measure with real data):
 
-| Library | One snapshot (raw / gzip) | Daily scans | Hourly scans |
-|---|---|---|---|
-| 10,000 tracks | 5 MB / 1 MB | 0.4 GB | 9 GB |
-| 50,000 tracks | 25 MB / 5 MB | 1.8 GB | 44 GB |
+| Library | One snapshot (raw / gzip) | Scans | Per year if all kept | Held under the retention policy below |
+|---|---|---|---|---|
+| 10,000 tracks | 5 MB / 1 MB | daily | 0.4 GB | 0.1 GB + 0.05 GB a year |
+| 10,000 tracks | 5 MB / 1 MB | hourly | 9 GB | 2.2 GB + 0.05 GB a year |
+| 50,000 tracks | 25 MB / 5 MB | daily | 1.8 GB | 0.5 GB + 0.26 GB a year |
+| 50,000 tracks | 25 MB / 5 MB | hourly | 44 GB | 11 GB + 0.26 GB a year |
 
 A Mac that is often off scans less than this. Retention (a daily backend job, not TTL):
 
@@ -263,7 +273,7 @@ Events are far smaller: 20,000 a year at about 600 bytes is about 12 MB.
 The node itself must already be initialised (admin user, Data, Index and Query services, memory quotas), which the Docker Compose setup does. The backend then runs, before serving requests:
 
 1. Wait for the cluster to be ready, retrying with a time limit. Exit with a clear message on bad credentials or missing permissions. Creating buckets needs Full Admin, one of the [three roles in Community Edition](https://docs.couchbase.com/server/current/introduction/editions.html).
-2. Create the bucket if missing: Couchbase type, **0 replicas** (the default of 1 [breaks durable writes on a single node](https://docs.couchbase.com/server/current/learn/data/transactions.html)), flush disabled.
+2. Create the bucket if missing: Couchbase type, **0 replicas** (the default of 1 [breaks durable writes on a single node](https://docs.couchbase.com/server/current/learn/data/transactions.html)), flush disabled, storage backend set explicitly to Couchstore (8.0 defaults to Magma, which Community Edition does not have).
 3. Create the `app` scope and `meta` collection if missing.
 4. Take `migration_lock` (insert; take over by CAS if older than 10 minutes).
 5. Apply migrations above the version in `layout`, then release the lock.
@@ -282,7 +292,6 @@ Migrations are numbered Python functions, like DigiScript's Alembic revisions. M
 | [Couchstore only (no Magma)](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/storage-engines.html), 100 MiB minimum bucket quota | Fine at this size. |
 | [Standard index storage only, on ForestDB](https://docs.couchbase.com/server/current/learn/services-and-indexes/indexes/storage-modes.html) | Keep the index set small. |
 | [No compression](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/compression.html) | Gzip raw payloads in the backend. |
-| [Expiry is documented as Enterprise](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/expiration.html) | Do not rely on TTL. |
 
 **Memory.** [Production minimum is 4 GiB of RAM and 2 cores](https://docs.couchbase.com/server/current/install/pre-install.html); the [Data and Index services need at least 256 MB of quota each](https://docs.couchbase.com/server/current/install/sizing-general.html), and Query needs none. Suggested starting point: Data 1024 MB (bucket 768 MB), Index 512 MB, container limit 4 GiB, on a NAS with 8 GiB or more. These are starting figures, not measurements.
 
