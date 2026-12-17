@@ -3,173 +3,34 @@ Apple Music History Tracker
 Collects periodic snapshots of your Apple Music library using SQLAlchemy ORM
 """
 
-import subprocess
-import re
 import time
-from datetime import datetime, date
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
+from datetime import date, datetime
 
+from app.library_reader import read_library
 from app.logging_config import logger
 
 
-def get_track_count():
-    """Get total number of tracks in library"""
-    cmd = [
-        "osascript",
-        "-e",
-        'tell application "Music" to get count of tracks of library playlist 1',
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    return int(result.stdout.strip())
+def collect_library_snapshot(max_workers=None):
+    """
+    Collect a complete snapshot of the library
 
+    Args:
+        max_workers: Deprecated and ignored, the library is read in bulk
 
-def get_track_properties(index):
-    """Get properties of a specific track by index (1-based)"""
-    cmd = [
-        "osascript",
-        "-e",
-        f'tell application "Music" to get properties of track {index} of library playlist 1',
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    Returns:
+        Tuple of (tracks, collection duration in seconds)
+    """
+    if max_workers is not None:
+        logger.warning("The workers option is deprecated and has no effect")
 
-    if result.returncode != 0:
-        return None
-
-    return parse_properties(result.stdout.strip())
-
-
-def parse_properties(props_str):
-    """Parse the properties string returned by AppleScript"""
-    props = {}
-
-    # Persistent ID (most important!)
-    match = re.search(r"persistent ID:([A-F0-9]+)", props_str)
-    if match:
-        props["persistent_id"] = match.group(1).strip()
-    else:
-        return None  # Can't track without persistent ID
-
-    # Name
-    match = re.search(r"name:(.*?)(?:, persistent ID:|$)", props_str)
-    if match:
-        props["name"] = match.group(1).strip()
-
-    # Artist
-    match = re.search(r"artist:(.*?)(?:, album artist:|$)", props_str)
-    if match:
-        props["artist"] = match.group(1).strip()
-
-    # Album
-    match = re.search(r"album:(.*?)(?:, genre:|$)", props_str)
-    if match:
-        props["album"] = match.group(1).strip()
-
-    # Album artist
-    match = re.search(r"album artist:(.*?)(?:, composer:|$)", props_str)
-    if match:
-        props["album_artist"] = match.group(1).strip()
-
-    # Genre
-    match = re.search(r"genre:(.*?)(?:, bit rate:|$)", props_str)
-    if match:
-        props["genre"] = match.group(1).strip()
-
-    # Year
-    match = re.search(r"year:(\d+)", props_str)
-    if match:
-        year = int(match.group(1))
-        props["year"] = year if year != 0 else None
-
-    # Duration (in seconds)
-    match = re.search(r"duration:([\d.]+)", props_str)
-    if match:
-        props["duration"] = float(match.group(1))
-
-    # Track number
-    match = re.search(r"track number:(\d+)", props_str)
-    if match:
-        props["track_number"] = int(match.group(1))
-
-    # Disc number
-    match = re.search(r"disc number:(\d+)", props_str)
-    if match:
-        props["disc_number"] = int(match.group(1))
-
-    # Played count
-    match = re.search(r"played count:(\d+)", props_str)
-    if match:
-        props["played_count"] = int(match.group(1))
-
-    # Skipped count
-    match = re.search(r"skipped count:(\d+)", props_str)
-    if match:
-        props["skipped_count"] = int(match.group(1))
-
-    # Date added
-    match = re.search(r"date added:date (.*?)(?:, time:|$)", props_str)
-    if match:
-        props["date_added"] = match.group(1).strip()
-
-    # Played date
-    match = re.search(r"played date:date (.*?)(?:,|$)", props_str)
-    if match:
-        date_str = match.group(1).strip()
-        if date_str != "missing value":
-            props["played_date"] = date_str
-
-    # Rating
-    match = re.search(r"rating:(\d+)", props_str)
-    if match:
-        props["rating"] = int(match.group(1))
-
-    # Location
-    match = re.search(r"location:alias (.*?)$", props_str)
-    if match:
-        props["location"] = match.group(1).strip()
-
-    return props
-
-
-def collect_library_snapshot(max_workers=20):
-    """Collect a complete snapshot of the library"""
-    total_tracks = get_track_count()
-    logger.info(f"Library scan started: {total_tracks} tracks")
-    logger.info(f"Parallel collection started with {max_workers} workers")
-
-    tracks = []
-    progress_lock = Lock()
-    completed = [0]
+    logger.info("Library scan started")
     start_time = time.time()
 
-    def update_progress():
-        with progress_lock:
-            completed[0] += 1
-            if completed[0] % 100 == 0 or completed[0] == total_tracks:
-                elapsed = time.time() - start_time
-                rate = completed[0] / elapsed if elapsed > 0 else 0
-                eta = (total_tracks - completed[0]) / rate if rate > 0 else 0
-                percent = round(completed[0] / total_tracks * 100, 1)
-                logger.info(
-                    f"Collection progress: {completed[0]}/{total_tracks} ({percent}%), ETA {round(eta)}s"
-                )
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_index = {
-            executor.submit(get_track_properties, i): i
-            for i in range(1, total_tracks + 1)
-        }
-
-        for future in as_completed(future_to_index):
-            index = future_to_index[future]
-            try:
-                props = future.result()
-                if props and "persistent_id" in props:
-                    tracks.append(props)
-            except Exception as e:
-                logger.warning(f"Track collection failed for index {index}: {str(e)}")
-
-            update_progress()
+    # The database requires a name, and stores an unrated track as 0
+    tracks = [
+        {**track, "name": track["name"] or "", "rating": track["rating"] or 0}
+        for track in read_library()["tracks"]
+    ]
 
     collection_duration = time.time() - start_time
     logger.info(
@@ -235,7 +96,6 @@ def store_snapshot(backend_manager, tracks, collection_duration):
             "track_number": track_data.get("track_number"),
             "disc_number": track_data.get("disc_number"),
             "date_added": track_data.get("date_added"),
-            "location": track_data.get("location"),
             "last_seen": timestamp_iso,
         }
 

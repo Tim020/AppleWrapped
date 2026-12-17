@@ -3,6 +3,7 @@
 import argparse
 import sys
 from pathlib import Path
+from app.library_reader import LibraryReadError
 from app.tracker import collect_command, report_command, stats_command
 from app.logging_config import configure_logging, logger
 from app.config import CouchbaseConfig
@@ -56,8 +57,8 @@ def main():
     collect_parser.add_argument(
         "--workers",
         type=int,
-        default=20,
-        help="Number of parallel workers (default: 20)",
+        default=None,
+        help="Deprecated, has no effect",
     )
     collect_parser.set_defaults(func=collect_command)
 
@@ -133,6 +134,10 @@ def main():
                     logger.info("No data to sync")
             else:
                 logger.debug("Couchbase still unavailable, sync deferred")
+
+    except LibraryReadError as e:
+        logger.error(f"Collection failed, nothing was saved: {e}")
+        sys.exit(1)
 
     finally:
         backend_manager.disconnect()
