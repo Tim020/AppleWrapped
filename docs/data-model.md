@@ -270,7 +270,7 @@ Records are far smaller: there is at most one per play or skip, so 20,000 a year
 
 ## 7. Bootstrap and migrations
 
-The node itself must already be initialised (admin user, Data, Index and Query services, memory quotas), which the Docker Compose setup does. The backend then runs, before serving requests:
+The cluster already exists, with the Data, Index and Query services and memory quotas set up. A local development container needs the same initialisation first. The backend then runs, before serving requests:
 
 1. Wait for the cluster to be ready, retrying with a time limit. Exit with a clear message on bad credentials or missing permissions. Creating buckets needs Full Admin, one of the [three roles in Community Edition](https://docs.couchbase.com/server/current/introduction/editions.html).
 2. Create the bucket if missing: Couchbase type, **0 replicas** (the default of 1 [breaks durable writes on a single node](https://docs.couchbase.com/server/current/learn/data/transactions.html)), flush disabled, storage backend set explicitly to Couchstore (8.0 defaults to Magma, which Community Edition does not have).
@@ -309,12 +309,12 @@ None is needed to start. The format is unchanged above.
 
 | # | Decision | Recommendation |
 |---|---|---|
-| 1 | Do two Macs on one iCloud library report the same persistent ID and the same metadata? | Test before adding a second Mac. The design works either way, but metadata that differs between Macs would create duplicate tracks and count plays twice. |
+| 1 | Do two Macs on one iCloud library report the same persistent ID and the same metadata? | Deferred: one Mac for now. Test before adding a second. |
 | 2 | Add `library_track_count` (P1)? | Yes, before #7 is built. |
 | 3 | When is a falling count a real reset? | Two complete snapshots from the same device, as above. |
 | 4 | How long to keep raw snapshots? | All for 90 days, then weekly. Keep everything longer if the NAS has room and scans are daily. |
 | 5 | Is `played_date` the time of play for plays made on other devices? | Treat it as such, and check with manual test 4 of the capture spike (#17) before relying on it. |
-| 6 | Couchbase version | `community-7.6.2` unless the NAS CPU has AVX2 or is ARM, then 8.0.x. Check the support dates for 7.6 first (not verified here). |
-| 7 | Who initialises the Couchbase node? | A one-off Compose init step, leaving the backend to manage bucket and below. |
+| 6 | Couchbase version | Decided: the existing Couchbase 8 cluster. Develop and test against 8.0.x. |
+| 7 | Who initialises the Couchbase node? | Decided: the cluster already exists. The backend manages the bucket and everything below it. |
 | 8 | Exclude skips and podcasts from "listening time"? | Skips yes (as above). Podcasts once P2 is settled. |
 | 9 | Several backend instances for a hosted service | Not now. It needs a per-user processing lock in `meta`. |
