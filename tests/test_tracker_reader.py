@@ -19,6 +19,7 @@ def test_collected_tracks_can_be_stored(sqlite_backend):
     with (
         patch.object(library_reader.subprocess, "run", return_value=completed(data)),
         patch.object(library_reader, "get_device_id", return_value=DEVICE_ID),
+        patch.object(library_reader, "_is_music_running", return_value=True),
     ):
         tracks, duration = tracker.collect_library_snapshot()
 

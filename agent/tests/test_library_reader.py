@@ -17,6 +17,7 @@ from agent import library_reader
 
 
 DEVICE_ID = "00000000-0000-4000-8000-000000000000"
+REAL_IS_MUSIC_RUNNING = library_reader._is_music_running
 
 
 def make_raw(count=2, **overrides):
@@ -57,6 +58,13 @@ def completed(data=None, returncode=0, stdout=None, stderr=""):
     if stdout is None:
         stdout = json.dumps(data)
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+@pytest.fixture(autouse=True)
+def music_running():
+    """Never look at the real process list"""
+    with patch.object(library_reader, "_is_music_running", return_value=True) as check:
+        yield check
 
 
 def read(*results):
@@ -178,6 +186,56 @@ class TestLibraryChanged:
         assert len(payload["tracks"]) == 2
 
 
+class TestMusicAccess:
+    def test_not_running_skips_osascript(self, music_running):
+        music_running.return_value = False
+
+        with pytest.raises(library_reader.MusicNotRunningError):
+            read()
+
+    def test_quit_between_retries(self, music_running):
+        music_running.side_effect = [True, False]
+
+        with patch.object(library_reader.time, "sleep"):
+            with pytest.raises(library_reader.MusicNotRunningError):
+                read(completed(reordered_ids()))
+
+    def test_script_reports_not_running(self):
+        with pytest.raises(library_reader.MusicNotRunningError):
+            read(completed({"not_running": True}))
+
+    def test_script_checks_music_is_running_by_default(self):
+        script = library_reader._build_script()
+
+        assert "if (!(Application('Music').running()))" in script
+
+    @pytest.mark.parametrize(
+        ("number", "error"),
+        [
+            (-1743, library_reader.AutomationPermissionError),
+            (-1744, library_reader.AutomationPermissionError),
+            (-600, library_reader.MusicNotRunningError),
+        ],
+    )
+    def test_apple_event_errors(self, number, error):
+        result = completed(returncode=1, stdout="", stderr=f"made-up ({number})")
+
+        with pytest.raises(error):
+            read(result)
+
+    def test_timeout(self):
+        with pytest.raises(library_reader.LibraryReadError, match="timed out"):
+            read(subprocess.TimeoutExpired("osascript", 1))
+
+
+@pytest.mark.parametrize(("code", "running"), [(0, True), (1, False)])
+def test_process_check(code, running):
+    # The autouse fixture replaces the module attribute, so call the original
+    result = subprocess.CompletedProcess([], code, b"", b"")
+    with patch.object(library_reader.subprocess, "run", return_value=result):
+        assert REAL_IS_MUSIC_RUNNING() is running
+
+
 class TestRetryPolicy:
     def test_backs_off_exponentially_up_to_the_cap(self):
         with patch.object(library_reader.time, "sleep") as sleep:
@@ -235,9 +293,9 @@ class TestScript:
       return tracks;
     })()"""
 
-    def script(self, overrides=""):
+    def script(self, overrides="", running="true"):
         fake = self.FAKE_TRACKS.replace("OVERRIDES", overrides)
-        script = library_reader._build_script("fakeTracks()")
+        script = library_reader._build_script("fakeTracks()", running)
         fields = json.dumps(
             [
                 [k, p]
@@ -254,6 +312,11 @@ class TestScript:
 
         assert data["columns"]["played_date"] == [946_782_245_000]
         assert data["columns"]["name"] == ["Caf\u00e9 \U0001f3b5"]
+
+    def test_tracks_are_not_touched_if_music_is_not_running(self):
+        script = self.script("throw new Error('touched');", running="false")
+
+        assert library_reader._run_script(script) == {"not_running": True}
 
     def test_unreadable_optional_property(self):
         data = library_reader._run_script(self.script("tracks.disliked = fail(-1728);"))
