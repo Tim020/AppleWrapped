@@ -1,0 +1,311 @@
+# Data model (Couchbase)
+
+Design for [#5](https://github.com/Tim020/AppleWrapped/issues/5). It covers what the bootstrap (#6) and ingest API (#7) need, and fixes #2 and #4. All examples are invented.
+
+It replaces the layout in `app/database/couchbase_backend.py` (`tracks`, `snapshots`, `playhistory`, `dailyplays`, `counters`). There is no data to migrate.
+
+## 1. Principles
+
+- **One document per play or skip.** Totals are queries over events. There are no daily roll-ups.
+- **Raw uploads are the source of truth.** Events and track state are derived from them and can be rebuilt.
+- **Deterministic keys** make every write safe to repeat. No multi-document transactions are used.
+- **Every user document has `user_id`**, in the key and in the body. Every index leads on it.
+- **Timestamps** are UTC strings in exactly `YYYY-MM-DDTHH:MM:SSZ` form, so string comparison is time order. Ingest normalises to this.
+- Every document has `type` and `doc_version`. Both are omitted from some examples below.
+- Ingest turns empty strings into `null`.
+
+## 2. Layout
+
+Bucket `apple_wrapped`, scope `app`, six collections. Scopes and collections are not used per user: a cluster allows [at most 1000 of each](https://docs.couchbase.com/server/current/learn/data/scopes-and-collections.html).
+
+| Collection | Documents | Key |
+|---|---|---|
+| `accounts` | user | `user::{user_id}` |
+| | device | `device::{user_id}::{device_id}` |
+| | token lookup (before the user is known) | `token::{sha256(token)}` |
+| | library | `library::{user_id}::{library_id}` |
+| `tracks` | track | `track::{user_id}::{track_id}` |
+| | alias (source ID to track) | `alias::{user_id}::{source}::{device_id}::{persistent_id}` |
+| | match (metadata to tracks) | `match::{user_id}::{sha256(match_key)}` |
+| `state` | counter state per library and track | `state::{user_id}::{library_id}::{track_id}` |
+| `events` | play or skip from a counter | `{kind}::{user_id}::{library_id}::{track_id}::{epoch}::{n}` |
+| | play from a listener, not yet seen by a scan | `listen::{user_id}::{event_id}` |
+| `uploads` | upload header | `upload::{user_id}::{device_id}::{source}::{collected_at}` |
+| | raw payload chunk (binary) | `raw::{user_id}::{device_id}::{source}::{collected_at}::{i}` |
+| `meta` | layout version, migration lock (no `user_id`) | `layout`, `migration_lock` |
+
+IDs are UUIDs, so keys stay under the [246-byte limit](https://docs.couchbase.com/server/current/learn/clusters-and-availability/size-limitations.html).
+
+A **library** is a set of counters that devices share. Macs using the same iCloud library get the same `library_id`; a Mac with its own separate library gets another. New devices join the user's default library unless configured otherwise.
+
+### Examples
+
+```json
+// user::u-7f3a
+{"type":"user","doc_version":1,"user_id":"u-7f3a","timezone":"Europe/London","created_at":"2030-01-01T09:00:00Z"}
+
+// device::u-7f3a::d-91c2   (token::{hash} holds only user_id and device_id)
+{"type":"device","user_id":"u-7f3a","device_id":"d-91c2","library_id":"l-01","token_hash":"ab12...","name":"Study Mac","revoked":false}
+
+// library::u-7f3a::l-01
+{"type":"library","user_id":"u-7f3a","library_id":"l-01",
+ "baseline_at":"2030-01-01T09:00:00Z","last_complete_at":"2030-01-05T21:00:00Z"}
+
+// track::u-7f3a::t-55aa
+{"type":"track","user_id":"u-7f3a","canonical_key":"track::u-7f3a::t-55aa",
+ "name":"Paper Lanterns","artist":"The Example Band","album_artist":null,"album":"Night Ferry",
+ "compilation":false,"album_key":"night ferry\u001fthe example band","album_artist_group":"The Example Band",
+ "genre":"Indie","year":2028,"duration":214.3,"track_number":3,"disc_number":1,"media_kind":"song",
+ "date_added":"2029-11-02T18:20:00Z","rating":80,"favorited":true,"disliked":false,
+ "first_seen":"2030-01-01T09:00:00Z","last_seen":"2030-01-05T21:00:00Z","metadata_at":"2030-01-05T21:00:00Z"}
+
+// alias::u-7f3a::apple_music::d-91c2::0A1B2C3D4E5F6071
+{"type":"alias","user_id":"u-7f3a","source":"apple_music","track_id":"t-55aa"}
+
+// match::u-7f3a::{sha256}
+{"type":"match","user_id":"u-7f3a","track_ids":["t-55aa"]}
+
+// state::u-7f3a::l-01::t-55aa
+{"type":"state","user_id":"u-7f3a","library_id":"l-01","track_id":"t-55aa",
+ "play":{"high":14,"epoch":0,"last_date":"2030-01-05T20:11:00Z"},
+ "skip":{"high":1,"epoch":0,"last_date":null},
+ "devices":{"d-91c2":{"persistent_id":"0A1B2C3D4E5F6071",
+   "play":{"seen":14,"epoch":0,"drop_at":null},"skip":{"seen":1,"epoch":0,"drop_at":null}}}}
+
+// play::u-7f3a::l-01::t-55aa::0::14
+{"type":"event","doc_version":1,"user_id":"u-7f3a","kind":"play","source":"apple_music",
+ "track_key":"track::u-7f3a::t-55aa","library_id":"l-01","epoch":0,"n":14,
+ "occurred_at":"2030-01-05T20:11:00Z","time_source":"played_date","exact":true,
+ "window_start":"2030-01-04T21:00:00Z","window_end":"2030-01-05T21:00:00Z",
+ "event_id":null,"upload_key":"upload::u-7f3a::d-91c2::apple_music::2030-01-05T21:00:00Z","calc_version":1}
+
+// upload::u-7f3a::d-91c2::apple_music::2030-01-05T21:00:00Z
+{"type":"upload","user_id":"u-7f3a","device_id":"d-91c2","library_id":"l-01","source":"apple_music",
+ "kind":"snapshot","collected_at":"2030-01-05T21:00:00Z","received_at":"2030-01-05T21:00:40Z",
+ "schema_version":1,"sha256":"9c1e...","track_count":8200,"chunks":2,"complete":true,
+ "window_start":"2030-01-04T21:00:00Z","status":"processed"}
+```
+
+`time_source` is `listener`, `played_date`, `skipped_date` or `inferred`. `exact` is false only for `inferred`.
+
+### Album grouping (#4)
+
+Computed at ingest:
+
+```
+album_artist_group = album_artist, else "Various Artists" if compilation, else artist
+album_key          = lower(trim(album)) + U+001F + lower(trim(album_artist_group))   (null if no album)
+```
+
+## 3. Indexes
+
+No primary indexes. Collections accessed only by key (`accounts`, `meta`) have none.
+
+```sql
+CREATE INDEX IF NOT EXISTS ix_events_time  ON events(user_id, kind, occurred_at, track_key, exact) WITH {"defer_build":true};
+CREATE INDEX IF NOT EXISTS ix_events_track ON events(user_id, track_key, kind, occurred_at) WITH {"defer_build":true};
+CREATE INDEX IF NOT EXISTS ix_events_eid   ON events(user_id, event_id) WHERE event_id IS NOT NULL WITH {"defer_build":true};
+CREATE INDEX IF NOT EXISTS ix_tracks_added ON tracks(user_id, date_added) WHERE type = "track" WITH {"defer_build":true};
+CREATE INDEX IF NOT EXISTS ix_state_user   ON state(user_id, library_id) WITH {"defer_build":true};
+CREATE INDEX IF NOT EXISTS ix_uploads      ON uploads(user_id, library_id, collected_at, status) WHERE type = "upload" WITH {"defer_build":true};
+```
+
+Then `BUILD INDEX` for any still deferred, one statement per collection. Run with query context `apple_wrapped.app`.
+
+## 4. Ingest and delta rules
+
+### Accepting an upload
+
+1. Resolve the token to `(user_id, device_id)`. The token decides the user; a different `device_id` in the body is rejected.
+2. Validate. Hash the canonical payload.
+3. If the header exists with the same hash and `status` is `processed`, return the stored result. A different hash gets 409.
+4. Write the gzipped chunks (5,000 tracks each), then the header with `status: "received"`. A header therefore implies all its chunks exist.
+5. Process. Uploads are processed one at a time per user, in `collected_at` order, by a single backend instance. On startup, resume any not `processed`.
+
+For each track, write events first, then state (with CAS). Then advance the library, then set the header to `processed`. A crash at any point is fixed by running the upload again: existing event keys are ignored.
+
+### Which track is it?
+
+1. Look up the alias for `(device_id, persistent_id)`. If found, use it. Metadata edits therefore do not split a track.
+2. Otherwise build `match_key` from normalised name, artist, album, album_artist, disc number, track number and duration rounded to whole seconds. From the match document, take a track that no other entry in this upload already maps to. If several qualify, take the one whose `high` is closest to the reported count.
+3. Otherwise create a track. `track_id` is a UUIDv5 of the alias key, so a retry creates the same one.
+
+Persistent IDs are **not** assumed to match between Macs. We found no Apple documentation either way, only conflicting forum reports.
+
+The newest `collected_at` wins for track metadata (`metadata_at`).
+
+### Completeness, baseline and order
+
+- A snapshot is **complete** if its track count equals the library size (proposal P1; until then every accepted upload is taken as complete, so the device must not send partial scans).
+- The first complete snapshot of a library is the **baseline**: it sets state and creates no events.
+- Before the baseline, incomplete uploads are stored but not processed.
+- After it, incomplete uploads are processed, but do not advance `last_complete_at`.
+- A track missing from a snapshot changes nothing.
+- An upload not yet started (no `window_start` on its header) with `collected_at` at or before `last_complete_at` is stored with `status: "late"` and creates no events. A rebuild (section 6) includes it in order.
+- A device's first upload to a library that already has a baseline only records what that device sees and raises `high`. The exception is a track whose `played_date` or `skipped_date` is after `last_complete_at` and whose count exceeds `high`: that creates one event (`n = c`).
+
+`window_start` is the library's `last_complete_at` when the upload is first processed, saved on the header so a retry gets the same value.
+
+### Counting
+
+Play and skip are handled alike, each with its own `high`, `epoch` and `last_date`. A null count is ignored. For a device's count `c`, where `seen` is that device's previous value:
+
+| Case | Action |
+|---|---|
+| `c > high` and `c > seen` | New plays `n = high+1 .. c`. Set `high = c`. |
+| `c <= high` and `c >= seen` | Nothing. A second Mac reporting synced plays lands here, so they are not counted twice. |
+| `c > high` and `c == seen` | Nothing. A Mac that has not yet synced a reset. |
+| `c < seen`, device `epoch` current | Possible reset. Set `drop_at`. If the next complete snapshot from this device is still below the old `seen`, do `epoch += 1`, `high = c`. No events. |
+| `c < seen`, device `epoch` old | Another device already applied the reset. Just record `c`. |
+| Device's `persistent_id` for the track changed and `c < seen` | Track was re-added: reset at once, then count from 0 if `date_added > window_start`. |
+
+A device with no `seen` value uses `seen = -1`. Always record `seen = c` and the current `epoch`, except while a reset is pending. A count back at or above `seen` cancels a pending reset.
+
+The epoch is part of the event key, so plays after a reset do not collide with earlier ones.
+
+**Track with no state, after the baseline:**
+
+- `date_added > window_start`: all `c` plays are new (`n = 1 .. c`).
+- Otherwise, if `played_date > window_start`: one new play (`n = c`), the rest is old history.
+- Otherwise: baseline only.
+
+### Dating (#2)
+
+For `k` new plays:
+
+- If `played_date` is later than the stored `last_date` and no later than `collected_at`, the last play (`n = c`) gets it: `time_source: "played_date"`, `exact: true`. This also dates plays that reach iCloud late.
+- All others get `time_source: "inferred"`, `exact: false`, and `occurred_at` = that `played_date`, or `collected_at` if there is none. This is the latest they could have happened. `window_start` records the earliest, and is pulled back to the stored `last_date` if `played_date` predates the window.
+
+Several plays between two scans therefore give `k` events: at most one exact, the rest inferred. More frequent scans narrow the windows.
+
+### Listener events (later)
+
+A listener reports `{event_id, persistent_id, kind, occurred_at}`. Batches are stored in `uploads` like snapshots (`kind: "listen"`). Each play must end up as **one** event:
+
+- **Duplicate:** an `event_id` already present (key lookup, then `ix_events_eid`) is ignored.
+- **Listener first:** if a counter event for the same track, without an `event_id`, has a window containing the time, upgrade it (`occurred_at`, `exact: true`, `time_source: "listener"`, `event_id`). Otherwise store `listen::...`, which counts in reports immediately.
+- **Scan later:** before creating ordinal `n`, skip it if an event already has that `n`. Otherwise claim the oldest unclaimed `listen::` event for the track with `occurred_at <= collected_at`, by setting its `library_id`, `epoch` and `n`. Create a new event only if there is none. These lookups use `ix_events_track` with `request_plus`. When `played_date` is within two track lengths of a listener event, that event is claimed for `n = c`.
+
+A listener event that never appears in the counter stays as a play. If iCloud delivers a count after a newer listener play, the claim can pair the wrong two events; totals stay right.
+
+## 5. Report queries
+
+Parameters: `$user`, `$from` (inclusive), `$to` (exclusive), `$limit`. The API turns calendar dates into UTC instants using the user's timezone. Reports use `request_plus` consistency. `c` is the canonical track, which allows cross-source merging (#15).
+
+```sql
+-- Overview
+SELECT SUM(CASE WHEN e.kind="play" THEN 1 ELSE 0 END) AS total_plays,
+       SUM(CASE WHEN e.kind="skip" THEN 1 ELSE 0 END) AS total_skips,
+       SUM(CASE WHEN e.kind="play" AND e.exact=FALSE THEN 1 ELSE 0 END) AS inferred_plays,
+       COUNT(DISTINCT CASE WHEN e.kind="play" THEN t.canonical_key END) AS unique_tracks,
+       SUM(CASE WHEN e.kind="play" THEN IFMISSINGORNULL(t.duration,0) ELSE 0 END) AS total_time
+FROM events e JOIN tracks t ON KEYS e.track_key
+WHERE e.user_id=$user AND e.kind IN ["play","skip"] AND e.occurred_at>=$from AND e.occurred_at<$to;
+
+-- Top songs (most skipped: e.kind="skip")
+SELECT c.name, c.artist, COUNT(*) AS plays
+FROM events e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
+WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to
+GROUP BY META(c).id, c.name, c.artist
+ORDER BY COUNT(*) DESC, c.name LIMIT $limit;
+
+-- Top artists (genres: replace c.artist with c.genre)
+SELECT c.artist, COUNT(*) AS plays
+FROM events e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
+WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to
+  AND c.artist IS NOT NULL
+GROUP BY c.artist
+ORDER BY COUNT(*) DESC, c.artist LIMIT $limit;
+
+-- Top albums
+SELECT MIN(c.album) AS album, MIN(c.album_artist_group) AS artist, COUNT(*) AS plays
+FROM events e JOIN tracks t ON KEYS e.track_key JOIN tracks c ON KEYS t.canonical_key
+WHERE e.user_id=$user AND e.kind="play" AND e.occurred_at>=$from AND e.occurred_at<$to
+  AND c.album_key IS NOT NULL
+GROUP BY c.album_key
+ORDER BY COUNT(*) DESC, MIN(c.album) LIMIT $limit;
+
+-- New discoveries
+SELECT RAW COUNT(DISTINCT canonical_key) FROM tracks
+WHERE type="track" AND user_id=$user AND date_added>=$from AND date_added<$to;
+
+-- Database stats
+SELECT RAW COUNT(*) FROM tracks WHERE type="track" AND user_id=$user AND date_added IS NOT MISSING;
+SELECT RAW COUNT(*) FROM uploads WHERE type="upload" AND user_id=$user AND library_id IS NOT MISSING;
+SELECT MIN(occurred_at) AS earliest, MAX(occurred_at) AS latest
+FROM events WHERE user_id=$user AND kind="play" AND occurred_at IS NOT MISSING;
+```
+
+Tests for #4: two artists with an album of the same title stay separate; a compilation with several artists and no album artist is one album. Run `EXPLAIN` on each query and confirm it uses the intended index.
+
+## 6. Raw retention and rebuild
+
+A raw payload is split into gzipped binary chunks of 5,000 tracks. One whole document could exceed the [20 MB document limit](https://docs.couchbase.com/server/current/learn/clusters-and-availability/size-limitations.html): at an estimated 500 bytes per track that happens near 40,000 tracks. Compression is done by the backend because Couchbase documents [compression as Enterprise-only](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/compression.html).
+
+Estimated size per year, assuming gzip shrinks the JSON about 5 times (measure with real data):
+
+| Library | One snapshot (raw / gzip) | Daily scans | Hourly scans |
+|---|---|---|---|
+| 10,000 tracks | 5 MB / 1 MB | 0.4 GB | 9 GB |
+| 50,000 tracks | 25 MB / 5 MB | 1.8 GB | 44 GB |
+
+A Mac that is often off scans less than this. Retention (a daily backend job, not TTL):
+
+- Keep every snapshot for 90 days, then the last complete one of each week.
+- Always keep baseline and first-per-device snapshots, and all listener batches.
+
+Events are far smaller: 20,000 a year at about 600 bytes is about 12 MB.
+
+**Rebuild** (after the delta logic changes): delete the user's `events` and `state`, then replay the retained uploads in `collected_at` order. Tracks, aliases and manual merges are kept, so IDs are stable. Reports are incomplete while it runs. Where snapshots have been thinned, rebuilt windows are wider and some `played_date` values are lost, so **a rebuild loses some timing detail**. Back up first.
+
+## 7. Bootstrap and migrations
+
+The node itself must already be initialised (admin user, Data, Index and Query services, memory quotas), which the Docker Compose setup does. The backend then runs, before serving requests:
+
+1. Wait for the cluster to be ready, retrying with a time limit. Exit with a clear message on bad credentials or missing permissions. Creating buckets needs Full Admin, one of the [three roles in Community Edition](https://docs.couchbase.com/server/current/introduction/editions.html).
+2. Create the bucket if missing: Couchbase type, **0 replicas** (the default of 1 [breaks durable writes on a single node](https://docs.couchbase.com/server/current/learn/data/transactions.html)), flush disabled.
+3. Create the `app` scope and `meta` collection if missing.
+4. Take `migration_lock` (insert; take over by CAS if older than 10 minutes).
+5. Apply migrations above the version in `layout`, then release the lock.
+
+Migrations are numbered Python functions, like DigiScript's Alembic revisions. Migration 1 creates the other collections and all indexes. Each must be safe to re-run; `layout` (`{"version":1,"applied":[...]}`) is updated after each. Retry while new collections are still propagating, and wait for indexes to be online. If the stored version is newer than the code, refuse to start.
+
+- New field: readers tolerate its absence, or a migration backfills it.
+- Changed index: create under a new name, build, then drop the old one.
+- Changed delta logic: bump `calc_version` and rebuild.
+
+## 8. Community Edition and the NAS
+
+| Limit | Effect here |
+|---|---|
+| [Up to 5 nodes, 4 query cores per node, no XDCR, index replicas, partitioned indexes or Backup Service](https://docs.couchbase.com/server/current/introduction/editions.html) | Fine for one node. Back up with `cbbackupmgr`. Get legal advice on the licence before running a hosted service. |
+| [Couchstore only (no Magma)](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/storage-engines.html), 100 MiB minimum bucket quota | Fine at this size. |
+| [Standard index storage only, on ForestDB](https://docs.couchbase.com/server/current/learn/services-and-indexes/indexes/storage-modes.html) | Keep the index set small. |
+| [No compression](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/compression.html) | Gzip raw payloads in the backend. |
+| [Expiry is documented as Enterprise](https://docs.couchbase.com/server/current/learn/buckets-memory-and-storage/expiration.html) | Do not rely on TTL. |
+
+**Memory.** [Production minimum is 4 GiB of RAM and 2 cores](https://docs.couchbase.com/server/current/install/pre-install.html); the [Data and Index services need at least 256 MB of quota each](https://docs.couchbase.com/server/current/install/sizing-general.html), and Query needs none. Suggested starting point: Data 1024 MB (bucket 768 MB), Index 512 MB, container limit 4 GiB, on a NAS with 8 GiB or more. These are starting figures, not measurements.
+
+**CPU.** On x86, [8.0 and later need x86-64-v3 (AVX2)](https://docs.couchbase.com/server/current/install/pre-install.html), which many low-power NAS processors lack. [7.6 needs only SSE4.2](https://docs.couchbase.com/server/7.6/install/pre-install.html). The official [`community` images are published for amd64 and arm64](https://hub.docker.com/_/couchbase/tags). Pin an exact tag.
+
+## 9. Proposed changes to the upload format
+
+None is needed to start. The format is unchanged above.
+
+- **P1:** add `library_track_count` (what Music reports before the scan), so partial scans can be detected. Sent with `schema_version` 2.
+- **P2:** define `media_kind` values, so reports can exclude podcasts and audiobooks. Until then nothing is filtered.
+- **P3:** define the listener batch format when the spike finishes; section 4 assumes `event_id` is a client-generated UUID that is kept across retries.
+
+## 10. Open decisions
+
+| # | Decision | Recommendation |
+|---|---|---|
+| 1 | Do two Macs on one iCloud library report the same persistent ID and the same metadata? | Test before adding a second Mac. The design works either way, but metadata that differs between Macs would create duplicate tracks and count plays twice. |
+| 2 | Add `library_track_count` (P1)? | Yes, before #7 is built. |
+| 3 | When is a falling count a real reset? | Two complete snapshots from the same device, as above. |
+| 4 | How long to keep raw snapshots? | All for 90 days, then weekly. Keep everything longer if the NAS has room and scans are daily. |
+| 5 | Time given to inferred plays | Latest possible time, with the window stored. Spreading them across the window looks smoother but invents listening times. |
+| 6 | Couchbase version | `community-7.6.2` unless the NAS CPU has AVX2 or is ARM, then 8.0.x. Check the support dates for 7.6 first (not verified here). |
+| 7 | Who initialises the Couchbase node? | A one-off Compose init step, leaving the backend to manage bucket and below. |
+| 8 | Exclude skips and podcasts from "listening time"? | Skips yes (as above). Podcasts once P2 is settled. |
+| 9 | Several backend instances for a hosted service | Not now. It needs a per-user processing lock in `meta`. |
