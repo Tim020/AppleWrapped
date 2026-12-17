@@ -6,14 +6,14 @@ the columns as JSON. All validation and type conversion happens here in Python.
 """
 
 import json
+import logging
 import subprocess
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from app.logging_config import logger
-
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 SOURCE = "apple_music"

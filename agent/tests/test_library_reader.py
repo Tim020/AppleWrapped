@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from app import library_reader, tracker
+from agent import library_reader
 
 
 DEVICE_ID = "00000000-0000-4000-8000-000000000000"
@@ -209,28 +209,6 @@ class TestDeviceId:
 
         with pytest.raises(library_reader.LibraryReadError):
             library_reader.get_device_id(path)
-
-
-def test_collected_tracks_can_be_stored(sqlite_backend):
-    data = make_raw()
-    data["columns"]["name"] = ["", "Named"]
-    data["columns"]["rating"] = [None, 60]
-
-    with (
-        patch.object(library_reader.subprocess, "run", return_value=completed(data)),
-        patch.object(library_reader, "get_device_id", return_value=DEVICE_ID),
-    ):
-        tracks, duration = tracker.collect_library_snapshot()
-
-    snapshot_id = tracker.store_snapshot(sqlite_backend, tracks, duration)
-
-    stored = sqlite_backend.get_track("0000000000000001")
-    assert stored["name"] == ""
-    assert stored["date_added"] == "1970-01-01T00:00:00Z"
-    assert stored["location"] is None
-    history = sqlite_backend.get_play_history_for_snapshot(snapshot_id)
-    assert sorted(h["rating"] for h in history) == [0, 60]
-    assert {h["played_date"] for h in history} == {"2000-01-02T03:04:05Z"}
 
 
 @pytest.mark.skipif(

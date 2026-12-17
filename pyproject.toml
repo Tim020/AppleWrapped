@@ -20,7 +20,7 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "agent/tests"]
 pythonpath = ["."]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
@@ -30,6 +30,7 @@ addopts = [
     "--strict-markers",
     "--tb=short",
     "--cov=app",
+    "--cov=agent",
     "--cov-report=term-missing",
     "--cov-report=html",
 ]
@@ -72,6 +73,6 @@ docstring-code-line-length = "dynamic"
 
 [tool.ruff.lint.isort]
 # Match isort configuration
-known-first-party = ["app"]
+known-first-party = ["agent", "app"]
 force-single-line = false
 lines-after-imports = 2
