@@ -6,14 +6,15 @@ the columns as JSON. All validation and type conversion happens here in Python.
 """
 
 import json
+import logging
+import os
 import subprocess
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from app.logging_config import logger
-
+logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 SOURCE = "apple_music"
@@ -24,6 +25,9 @@ DEFAULT_DEVICE_ID_PATH = (
     Path.home() / "Library" / "Application Support" / "AppleWrapped" / "device_id"
 )
 LIBRARY_TRACKS = "Application('Music').libraryPlaylists[0].tracks"
+# Asking whether an application is running does not launch it
+MUSIC_RUNNING = "Application('Music').running()"
+OSASCRIPT_TIMEOUT_SECONDS = 10 * 60
 
 
 class LibraryReadError(RuntimeError):
@@ -32,6 +36,24 @@ class LibraryReadError(RuntimeError):
 
 class LibraryChangedError(LibraryReadError):
     """The library changed while it was being read"""
+
+
+class MusicNotRunningError(LibraryReadError):
+    """Music is not running, and reading it would launch it"""
+
+    def __init__(self):
+        super().__init__("Music is not running")
+
+
+class AutomationPermissionError(LibraryReadError):
+    """macOS has not allowed this program to control Music"""
+
+    def __init__(self):
+        super().__init__(
+            "No permission to read the Music library. Allow it in System Settings > "
+            "Privacy & Security > Automation, by enabling Music for the program "
+            "that runs this command"
+        )
 
 
 def _text(value):
@@ -120,6 +142,8 @@ function readLibrary(tracks, fields, required) {
 }
 
 function run() {
+  // Checked first: any other request to Music would launch it
+  if (!(__RUNNING__)) return JSON.stringify({not_running: true});
   const result = readLibrary(__TRACKS__, __FIELDS__, __REQUIRED__);
   // Pure ASCII output, so decoding does not depend on the locale
   return JSON.stringify(result).replace(
@@ -129,15 +153,32 @@ function run() {
 """
 
 
-def _build_script(tracks_expression=LIBRARY_TRACKS):
+def _build_script(tracks_expression=LIBRARY_TRACKS, running_expression=MUSIC_RUNNING):
     fields = [
         [key, prop] for key, (prop, _) in FIELDS.items() if key != "persistent_id"
     ]
     return (
         _JXA_TEMPLATE.replace("__FIELDS__", json.dumps(fields))
         .replace("__REQUIRED__", json.dumps(REQUIRED_COLUMNS))
+        .replace("__RUNNING__", running_expression)
         .replace("__TRACKS__", tracks_expression)
     )
+
+
+def _is_music_running():
+    """Check the process list, which cannot launch Music"""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/pgrep", "-x", "-U", str(os.getuid()), "Music"],
+            capture_output=True,
+        )
+    except OSError as e:
+        raise LibraryReadError(f"Could not run pgrep: {e}") from e
+
+    # pgrep exits with 1 when nothing matches, and higher on errors
+    if result.returncode > 1:
+        raise LibraryReadError(f"pgrep failed with exit code {result.returncode}")
+    return result.returncode == 0
 
 
 def _run_script(script):
@@ -148,11 +189,19 @@ def _run_script(script):
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            timeout=OSASCRIPT_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired as e:
+        raise LibraryReadError("osascript timed out") from e
     except OSError as e:
         raise LibraryReadError(f"Could not run osascript: {e}") from e
 
     if result.returncode != 0:
+        # Apple Event error numbers: not permitted, consent needed, not running
+        if "(-1743)" in result.stderr or "(-1744)" in result.stderr:
+            raise AutomationPermissionError
+        if "(-600)" in result.stderr:
+            raise MusicNotRunningError
         raise LibraryReadError(
             f"osascript failed with exit code {result.returncode}: "
             f"{result.stderr.strip()}"
@@ -199,7 +248,12 @@ def _read_columns():
     attempt = 1
 
     while True:
+        # Checked on every attempt: Music may have quit while waiting to retry
+        if not _is_music_running():
+            raise MusicNotRunningError
         data = _run_script(script)
+        if data.get("not_running"):
+            raise MusicNotRunningError
         ids = data["ids"]
         lengths_match = all(len(c) == len(ids) for c in data["columns"].values())
 
@@ -248,6 +302,8 @@ def read_library(device_id=None, device_id_path=DEFAULT_DEVICE_ID_PATH):
         device_id_path: Where the generated device ID is persisted
 
     Raises:
+        MusicNotRunningError: if Music is not running. It is never launched.
+        AutomationPermissionError: if macOS does not allow reading Music
         LibraryReadError: if the library could not be read reliably
     """
     if device_id is None:

@@ -6,7 +6,7 @@ Collects periodic snapshots of your Apple Music library using SQLAlchemy ORM
 import time
 from datetime import date, datetime
 
-from app.library_reader import read_library
+from agent.library_reader import read_library
 from app.logging_config import logger
 
 

@@ -3,7 +3,7 @@
 import argparse
 import sys
 from pathlib import Path
-from app.library_reader import LibraryReadError
+from agent.library_reader import LibraryReadError
 from app.tracker import collect_command, report_command, stats_command
 from app.logging_config import configure_logging, logger
 from app.config import CouchbaseConfig
