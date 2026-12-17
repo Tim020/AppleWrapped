@@ -1,9 +1,11 @@
 // Listens for Music's distributed notifications. Read-only; exits by itself.
-// Usage: playerinfo_listener [seconds] [--check-id] [--show-values]
+// Usage: playerinfo_listener [seconds] [--check-id] [--show-values] [--library-change]
 //   --check-id     on each event, compare the payload PersistentID with what
 //                  AppleScript reports for the current track (prints true/false)
 //   --show-values  also print payload values. These are personal listening data:
 //                  keep the output local and never paste it into the repo.
+//   --library-change  also log the library change notification (the string
+//                  behind ITLibraryDidChangeNotification); needs no framework
 import Foundation
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -54,7 +56,18 @@ let observers = ["com.apple.Music.playerInfo", "com.apple.iTunes.playerInfo"].ma
     }
 }
 
+var changes = 0
+let changeObserver = args.contains("--library-change")
+    ? center.addObserver(
+        forName: Notification.Name("com.apple.AMPLibraryAgent.libraryChanged"), object: nil, queue: .main
+    ) { _ in
+        changes += 1
+        print("\(ISO8601DateFormatter().string(from: Date())) library_changed")
+    }
+    : nil
+
 print("listening for \(Int(seconds))s")
 RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
 observers.forEach { center.removeObserver($0) }
-print("done, events=\(events)")
+if let changeObserver { center.removeObserver(changeObserver) }
+print("done, events=\(events) library_changes=\(changes)")

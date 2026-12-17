@@ -4,9 +4,10 @@
 
 1. **Keep the scheduled bulk AppleScript/JXA scan as the source of truth.** It works here, reads each
    property for the whole library in one call, and supplies the persistent ID and counts.
-2. **Later, optionally add a small `playerInfo` listener** to record more exact play times. Treat it as
-   enrichment only: it is undocumented and misses anything that happens while it is not running.
-   Run manual tests 1-2 before building it.
+2. **Later, optionally add a small listener** for more exact play times. Prefer the documented library
+   change notification (re-query recently played tracks when it fires) if manual test 1 shows it fires
+   on play count changes. Otherwise use the undocumented `playerInfo`. Either is enrichment only:
+   events sent while the listener is not running are lost.
 3. **Do not move to `iTunesLibrary.framework` yet.** It needs a separate Media Library permission, which
    was denied here, so its freshness is untested. Revisit after manual test 3.
 4. **Do not use MusicKit / Apple Music API for counting.** The documented recently-played endpoint
@@ -57,6 +58,16 @@ Tested on macOS 26.7.3 (Apple silicon), Swift 6.4.4, December 2026. All probes a
   timing, and may not agree with Music's own counts.
 - There is no replay: events sent while the listener is down, asleep or logged out are lost.
 - It only sees this Mac's Music app, never other devices.
+
+### Library change notification (candidate trigger)
+
+- **Verified:** the string behind `ITLibraryDidChangeNotification` is
+  `com.apple.AMPLibraryAgent.libraryChanged`. Printing it needs no `ITLibrary` instance, and no
+  permission check was logged. A listener can subscribe to the string without loading the framework.
+- **Documented:** it says only that
+  [something changed](https://developer.apple.com/documentation/ituneslibrary/itlibrarydidchangenotification).
+- **Unverified:** whether it fires when a play count changes, how late, and whether it is posted when
+  no framework client is connected. A 60 s passive run with Music stopped received nothing.
 
 ## 2. `iTunesLibrary.framework`
 
@@ -118,7 +129,10 @@ open, and whether `played date` is the time of play or of sync.
 
 - [`GET /v1/me/recent/played/tracks`](https://developer.apple.com/documentation/applemusicapi/get-v1-me-recent-played-tracks)
   needs a Music User Token, returns at most 30 per request, and shows no played-at time or play count
-  in its response. Total history depth is not stated.
+  in its response. Total history depth is not stated. A developer reports that the related
+  `/v1/me/recent/played` (resources, not tracks) rejects more than
+  [10 per request and holds about 50](https://developer.apple.com/forums/thread/669720), so real
+  limits may be tighter than documented.
 - [`MusicRecentlyPlayedRequest`](https://developer.apple.com/documentation/musickit/musicrecentlyplayedrequest)
   is available from macOS 13.
   [`Song.lastPlayedDate`](https://developer.apple.com/documentation/musickit/song/lastplayeddate)
@@ -145,12 +159,15 @@ public repo. Record only yes/no results and delays.
 
 ```sh
 swiftc -o /tmp/playerinfo_listener playerinfo_listener.swift
-/tmp/playerinfo_listener 900 --check-id     # add --show-values to inspect locally
+/tmp/playerinfo_listener 900 --check-id --library-change     # add --show-values to inspect locally
 ```
 
 Play a library track, pause, resume, seek, skip, let one finish, repeat one, then try a streamed track
 not in the library and a radio station. Note for each: event count, state, keys, and whether
 `matches_applescript_current_track` is true.
+
+For the library change notification, let a track play to the end and note whether `library_changed`
+appears and how many seconds after the end. Run this before test 3, so no framework client is running.
 
 **2. Reliability.** Leave the listener running for a day of normal use, including sleep and wake, then
 quit and reopen Music. Compare the tracks it saw with play count changes from two scans.
