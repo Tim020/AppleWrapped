@@ -81,9 +81,7 @@ class Store:
         return True
 
     def upsert(self, collection: str, key: str, doc: dict):
-        self.collection(collection).upsert(
-            key, doc, UpsertOptions(timeout=_KV_TIMEOUT)
-        )
+        self.collection(collection).upsert(key, doc, UpsertOptions(timeout=_KV_TIMEOUT))
 
     def replace(self, collection: str, key: str, doc: dict, cas, durable=False):
         """Raises CasMismatchException if the document changed since it was read"""
